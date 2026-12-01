@@ -80,12 +80,20 @@ pub enum Rate {
     Auto { cap: &'static Profile },
 }
 
-pub struct CallConfig {
-    pub identity: Identity,
-    /// The contact's static public key. Nobody else is answered.
-    pub peer: [u8; 32],
+/// A contact as the engine needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    /// The contact's static public key.
+    pub key: [u8; 32],
     /// Pairing secret, or `samband_proto::handshake::NO_PSK`.
     pub psk: [u8; 32],
+}
+
+pub struct CallConfig {
+    pub identity: Identity,
+    /// A caller calls the first; a listener answers any of them and nobody
+    /// else.
+    pub peers: Vec<Peer>,
     pub role: Role,
     pub route: Route,
     pub bind: SocketAddr,
@@ -145,8 +153,8 @@ pub enum Event {
     PipeOpen,
     /// A handshake packet was sent (attempt counts from 1).
     HandshakeSent { attempt: u32 },
-    /// Keys are agreed and the peer is proven present.
-    Secure { remote: SocketAddr, handshake_hash: [u8; 32] },
+    /// Keys are agreed and the peer, identified by its key, is proven present.
+    Secure { peer: [u8; 32], remote: SocketAddr, handshake_hash: [u8; 32] },
     /// The peer is calling and waits for [`Command::Accept`].
     Incoming,
     /// The call was accepted; audio flows.
@@ -236,8 +244,12 @@ struct Engine {
     phase: Phase,
     session: Option<Session>,
     remote: Option<SocketAddr>,
-    /// Highest HS_INIT timestamp accepted from the peer (replay defence).
-    last_init_timestamp: u64,
+    /// Highest HS_INIT timestamp accepted per contact (replay defence).
+    init_timestamps: std::collections::HashMap<[u8; 32], u64>,
+    /// Key of the contact the current session is with.
+    active_peer: Option<[u8; 32]>,
+    /// The current session runs through the relay's pipe, not directly.
+    via_relay: bool,
     /// The peer has proven it holds the session keys.
     confirmed: bool,
     /// The call is accepted and audio flows.
@@ -335,7 +347,9 @@ pub async fn run(
         phase: Phase::Waiting,
         session: None,
         remote: None,
-        last_init_timestamp: 0,
+        init_timestamps: Default::default(),
+        active_peer: None,
+        via_relay: false,
         confirmed: false,
         accepted: false,
         secure_since: None,
@@ -399,6 +413,9 @@ pub async fn run(
                 ping_id: 0,
                 last_heard: now,
             });
+            // A caller goes through the relay. A listener registers there but
+            // also answers calls that arrive directly.
+            engine.via_relay = engine.cfg.role == Role::Caller;
             engine.remote = Some(addr);
         }
         (Role::Caller, Route::Direct { remote: Some(remote) }) => {
@@ -466,18 +483,18 @@ impl Engine {
 
     /// Send an end-to-end packet to the peer, by whichever route is in use.
     async fn send_raw(&mut self, packet: &[u8]) -> io::Result<()> {
-        if let Some(relay) = &self.relay {
+        if self.via_relay {
             // On the relayed path the channel field carries the pipe ID.
-            let Some(pipe) = relay.pipe else { return Ok(()) };
+            let Some((addr, Some(pipe))) = self.relay.as_ref().map(|r| (r.addr, r.pipe)) else { return Ok(()) };
             let mut relabelled = packet.to_vec();
             wire::set_channel(&mut relabelled, pipe).map_err(Self::proto_err)?;
-            return self.send_datagram(&relabelled).await;
+            return self.send_datagram(&relabelled, addr).await;
         }
-        self.send_datagram(packet).await
+        let Some(remote) = self.remote else { return Ok(()) };
+        self.send_datagram(packet, remote).await
     }
 
-    async fn send_datagram(&mut self, packet: &[u8]) -> io::Result<()> {
-        let Some(remote) = self.remote else { return Ok(()) };
+    async fn send_datagram(&mut self, packet: &[u8], remote: SocketAddr) -> io::Result<()> {
         self.tx_packets += 1;
         self.tx_bytes += packet.len() + ip_overhead(&remote);
         if self.cfg.drop_percent > 0 && self.random() % 100 < u64::from(self.cfg.drop_percent) {
@@ -511,14 +528,13 @@ impl Engine {
                 ..Default::default()
             },
         };
-        let (handshake, packet) = Initiator::start(
-            Flavor::Peer,
-            &self.cfg.identity,
-            &self.cfg.peer,
-            Some(&self.cfg.psk),
-            &hello,
-        )
-        .map_err(Self::proto_err)?;
+        let Some(peer) = self.cfg.peers.first().copied() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no contact to call"));
+        };
+        self.active_peer = Some(peer.key);
+        let (handshake, packet) =
+            Initiator::start(Flavor::Peer, &self.cfg.identity, &peer.key, Some(&peer.psk), &hello)
+                .map_err(Self::proto_err)?;
         self.phase = Phase::Calling {
             handshake: Box::new(handshake),
             attempt,
@@ -545,7 +561,7 @@ impl Engine {
     }
 
     async fn on_hs_resp(&mut self, packet: &[u8]) -> io::Result<()> {
-        let pipe = self.relay.as_ref().map(|r| r.pipe);
+        let pipe = self.via_relay.then(|| self.relay.as_ref().and_then(|r| r.pipe));
         let Phase::Calling { handshake, .. } = &mut self.phase else { return Ok(()) };
         let expected = match pipe {
             Some(pipe) => pipe,
@@ -571,16 +587,25 @@ impl Engine {
         if !matches!(self.cfg.role, Role::Listener) {
             return Ok(());
         }
-        // Through a relay, a call arrives on a pipe named by the channel field.
+        // Through a relay, a call arrives from the relay's address on a pipe
+        // named by the channel field. Anything else is a direct call.
+        let piped = self.relay.as_ref().is_some_and(|r| r.addr == from);
         let pipe = wire::channel(packet).ok().filter(|&c| c != 0);
-        if self.relay.is_some() && pipe.is_none() {
+        if piped && pipe.is_none() {
             return Ok(());
         }
+        // One call at a time: a second contact does not displace a call
+        // that is up. (The same contact may renew its session.)
+        let busy_with = self.active_peer.filter(|_| self.confirmed);
         let Ok((responder, hello)) = Responder::read(Flavor::Peer, &self.cfg.identity, packet) else {
             self.auth_failures += 1;
             return Ok(());
         };
-        if responder.remote_static() != &self.cfg.peer || hello.timestamp_ms <= self.last_init_timestamp {
+        let key = *responder.remote_static();
+        let Some(peer) = self.cfg.peers.iter().find(|p| p.key == key).copied() else { return Ok(()) };
+        if busy_with.is_some_and(|busy| busy != key)
+            || self.init_timestamps.get(&key).is_some_and(|&last| hello.timestamp_ms <= last)
+        {
             return Ok(());
         }
         let Ok(totp_step) = self.check_call_in_code(hello.ext.totp) else { return Ok(()) };
@@ -589,11 +614,13 @@ impl Engine {
             ext: Extensions { modes: Some(Decoder::supported_modes()), ..Default::default() },
         };
         let (session, answer) =
-            responder.respond(Some(&self.cfg.psk), &resp).map_err(Self::proto_err)?;
-        self.last_init_timestamp = hello.timestamp_ms;
+            responder.respond(Some(&peer.psk), &resp).map_err(Self::proto_err)?;
+        self.init_timestamps.insert(key, hello.timestamp_ms);
+        self.active_peer = Some(key);
         self.totp_pending_step = totp_step;
         self.remote = Some(from);
-        if let Some(relay) = &mut self.relay {
+        self.via_relay = piped;
+        if piped && let Some(relay) = &mut self.relay {
             relay.pipe = pipe;
         }
         self.install_session(session);
@@ -636,8 +663,8 @@ impl Engine {
             call_in.state.lock().unwrap_or_else(|e| e.into_inner()).used_step = Some(step);
         }
         self.secure_since = Some(Instant::now());
-        if let (Some(session), Some(remote)) = (&self.session, self.remote) {
-            self.emit(Event::Secure { remote, handshake_hash: *session.handshake_hash() });
+        if let (Some(session), Some(remote), Some(peer)) = (&self.session, self.remote, self.active_peer) {
+            self.emit(Event::Secure { peer, remote, handshake_hash: *session.handshake_hash() });
         }
         if self.cfg.role == Role::Listener {
             if self.cfg.auto_accept {
@@ -818,20 +845,24 @@ impl Engine {
         relay.attempt += 1;
         relay.retry_at = Instant::now() + relay.rto;
         relay.rto = (relay.rto * 3 / 2).min(HANDSHAKE_RTO_MAX);
-        self.send_datagram(&packet).await
+        let addr = relay.addr;
+        self.send_datagram(&packet, addr).await
     }
 
     async fn send_to_relay(&mut self, records: &[Record]) -> io::Result<()> {
         let plaintext = record::encode(records).map_err(Self::proto_err)?;
-        let Some(session) = self.relay.as_mut().and_then(|r| r.session.as_mut()) else { return Ok(()) };
+        let Some(relay) = &mut self.relay else { return Ok(()) };
+        let Some(session) = &mut relay.session else { return Ok(()) };
         let packet = session.seal(&plaintext).map_err(Self::proto_err)?;
-        self.send_datagram(&packet).await
+        let addr = relay.addr;
+        self.send_datagram(&packet, addr).await
     }
 
     async fn send_connect(&mut self) -> io::Result<()> {
         let Some(relay) = &mut self.relay else { return Ok(()) };
         relay.connect_at = Instant::now() + CONNECT_RTO;
-        let request = Record::Connect { id: relay.connect_id, target: self.cfg.peer };
+        let Some(target) = self.cfg.peers.first().map(|p| p.key) else { return Ok(()) };
+        let request = Record::Connect { id: relay.connect_id, target };
         self.send_to_relay(&[request]).await
     }
 
@@ -908,10 +939,13 @@ impl Engine {
     // ---- Receiving -------------------------------------------------------
 
     async fn on_packet(&mut self, packet: &[u8], from: SocketAddr) -> io::Result<Option<EndReason>> {
-        if let Some(relay) = &self.relay {
-            if from != relay.addr {
-                return Ok(None);
-            }
+        if let Some(relay) = &self.relay
+            && from != relay.addr
+            && self.cfg.role == Role::Caller
+        {
+            return Ok(None);
+        }
+        if let Some(relay) = self.relay.as_ref().filter(|r| r.addr == from) {
             // Packets for our own session with the relay are told apart from
             // piped end-to-end packets by the channel ID.
             let channel = wire::channel(packet).ok();
@@ -934,7 +968,12 @@ impl Engine {
     }
 
     async fn on_transport(&mut self, packet: &[u8], from: SocketAddr) -> io::Result<Option<EndReason>> {
-        let pipe = self.relay.as_ref().map(|r| r.pipe);
+        let relay_addr = self.relay.as_ref().map(|r| r.addr);
+        // A relayed session's packets come from the relay and nowhere else.
+        if self.via_relay && relay_addr != Some(from) {
+            return Ok(None);
+        }
+        let pipe = self.via_relay.then(|| self.relay.as_ref().and_then(|r| r.pipe));
         let Some(session) = &mut self.session else { return Ok(None) };
         let expected = match pipe {
             Some(pipe) => pipe,

@@ -1,0 +1,12 @@
+[package]
+name = "samband-store"
+description = "The station's identity, settings and contacts on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-proto = { path = "../samband-proto" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"

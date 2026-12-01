@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use samband_core::{Event, PacketMark, PlayoutStats, Report, Role, Route, Stats};
+use samband_core::{Event, PacketMark, PlayoutStats, Report, Role, Stats};
 use samband_panel::Panel;
 
 fn main() {
@@ -18,27 +18,27 @@ fn main() {
 
     let interval = Duration::from_millis(200);
     let mut panel = Panel::new(interval);
-    let relay = Route::Relay { addr: "203.0.113.7:7919".parse().unwrap(), key: [7; 32] };
+    let relay = "RELAY 203.0.113.7:7919";
     let peer: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(0x8f));
 
     match scene.as_str() {
         "standby" => {
-            panel.begin(Role::Listener, relay, peer, true);
+            panel.begin(Role::Listener, relay, true, None);
             panel.apply(&Event::Registered { relay: "203.0.113.7:7919".parse().unwrap() });
         }
         "calling" => {
-            panel.begin(Role::Caller, Route::Direct { remote: Some("198.51.100.20:7927".parse().unwrap()) }, peer, false);
+            panel.begin(Role::Caller, "DIRECT 198.51.100.20:7927", false, Some(peer));
             for attempt in 1..=3 {
                 panel.apply(&Event::HandshakeSent { attempt });
             }
         }
         _ => {
             let lossy = scene == "lossy";
-            panel.begin(Role::Caller, relay, peer, true);
+            panel.begin(Role::Caller, relay, true, Some(peer));
             panel.apply(&Event::Registered { relay: "203.0.113.7:7919".parse().unwrap() });
             panel.apply(&Event::PipeOpen);
             panel.apply(&Event::HandshakeSent { attempt: 1 });
-            panel.apply(&Event::Secure { remote: "203.0.113.7:7919".parse().unwrap(), handshake_hash: [0x5b; 32] });
+            panel.apply(&Event::Secure { peer, remote: "203.0.113.7:7919".parse().unwrap(), handshake_hash: [0x5b; 32] });
             panel.apply(&Event::Accepted);
             let mut seed = 12345u32;
             let mut random = move || {

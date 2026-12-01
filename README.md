@@ -14,14 +14,14 @@ Working: the protocol core, six bitrate profiles, direct calls, calls through
 a relay, the relay server, a command-line client with WAV or live audio, and
 the GTK4 instrument panel with push-to-talk and duplex.
 
-Also working: automatic bitrate adaptation from the peer's loss reports,
-constant-rate transmission (fixed-size packets at a fixed interval, so an
-observer cannot see who talks when), TOTP call-in codes, and a start-up
-self-test of the cryptography and codecs.
+Also working: several contacts with pairing by exchanging one string (shown
+as text and QR code), pairings that expire, automatic bitrate adaptation,
+constant-rate transmission (an observer cannot see who talks when), TOTP
+call-in codes, a start-up self-test, and zeroize.
 
-Not yet built: pairing (QR, short code), SAS, the YubiKey ignition key,
-zeroize, multi-relay failover and the direct path upgrade for relayed calls.
-Keys are kept in plain files, and the panel holds one contact.
+Not yet built: pairing by short code, SAS, the YubiKey ignition key,
+multi-relay failover and the direct path upgrade for relayed calls. Keys are
+kept in plain (private) files.
 
 ## Build
 
@@ -84,11 +84,19 @@ samband-gtk            # stand by for calls
 samband-gtk --call     # call the configured contact at once
 ```
 
-SETUP holds this station's public key (give it to the contact), the contact's
-key, an optional pairing secret, and how to reach the contact: a direct
-address, a relay, or both. With a relay set the station registers there and
-waits; otherwise it listens on UDP 7927. CALL uses the direct address when
-there is one and the relay otherwise.
+**Contacts.** Pair… shows this station's pairing string as text and QR code
+and takes in the other station's. One side presses New Pairing String and
+gives the string to the other; the other adds it and gives its own string
+back. The string contains the shared secret, so exchange it in person or over
+a channel you trust. A pairing expires after 90 days by default and the
+contact then has to be paired again.
+
+**Setup** holds the station's name, where others can reach it directly, the
+port it listens on, a relay to register with, an optional call-in secret, the
+pairing lifetime, and Zeroize, which destroys the key, the settings and all
+contacts. A station with a relay is reachable both through the relay and
+directly. Call uses the selected contact's direct address when it has one and
+its relay otherwise.
 
 The panel shows the link state and the authenticated contact, microphone and
 speaker levels, wire bitrates, loss in both directions, round trip, jitter
@@ -100,9 +108,10 @@ the graphs and the packet strip are drawn by the app. With Duplex off, hold
 Hold to Talk or the space bar to transmit.
 
 The microphone and speaker are opened only while a call is up. The key is in
-`~/.local/share/samband/identity.key` and the settings in
-`~/.config/samband/settings.conf`; `SAMBAND_HOME` moves both, which lets two
-stations run on one machine (with `SAMBAND_PORT` for the second listener).
+`~/.local/share/samband/identity.key` and settings and contacts in
+`~/.config/samband/station.toml`; `SAMBAND_HOME` moves both into one
+directory, which lets two stations run on one machine (give the second a
+different listen port).
 
 `cargo run -p samband-gtk --example render -- drawn.png lossy` draws the graphs
 and the packet strip to an image with synthetic data.
@@ -152,6 +161,7 @@ keys or audio.
 | `crates/samband-core` | Call engine, platform-neutral |
 | `crates/samband-platform` | Desktop audio (cpal) |
 | `crates/samband-panel` | Panel view model and diagnosis rules, no toolkit |
+| `crates/samband-store` | Identity, station settings and contacts on disk |
 | `crates/samband-cli` | `samband` command-line client |
 | `apps/linux-gtk` | `samband-gtk` instrument panel |
 | `crates/samband-relay` | `sambandd` |

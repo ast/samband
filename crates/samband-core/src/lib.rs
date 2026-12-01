@@ -6,7 +6,7 @@ pub mod audio;
 mod call;
 mod stats;
 
-pub use call::{CallConfig, CallIn, Command, EndReason, Event, Rate, Role, Route, run};
+pub use call::{CallConfig, CallIn, Command, EndReason, Event, Peer, Rate, Role, Route, run};
 pub use samband_media::{PROFILES, PlayoutStats, Profile};
 pub use samband_proto::{Identity, Report};
 pub use stats::{PacketMark, Stats};

@@ -10,7 +10,8 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use samband_core::audio::{AudioSink, AudioSource};
 use samband_core::{
-    CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Profile, Rate, Role, Route, Stats,
+    CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Peer, Profile, Rate, Role, Route,
+    Stats,
 };
 use samband_proto::{DIRECT_PORT, RELAY_PORT, base32, totp};
 use samband_proto::handshake::NO_PSK;
@@ -233,8 +234,10 @@ fn call(role: Role, remote: Option<SocketAddr>, opts: CallOpts) -> Result<(), St
     });
     let cfg = CallConfig {
         identity: read_key(&opts.key)?,
-        peer: parse_key(&opts.peer, "--peer")?,
-        psk: opts.psk.as_deref().map(|p| parse_key(p, "--psk")).transpose()?.unwrap_or(NO_PSK),
+        peers: vec![Peer {
+            key: parse_key(&opts.peer, "--peer")?,
+            psk: opts.psk.as_deref().map(|p| parse_key(p, "--psk")).transpose()?.unwrap_or(NO_PSK),
+        }],
         role,
         route,
         bind,
@@ -318,7 +321,7 @@ fn print_event(event: &Event) {
         Event::Registered { relay } => eprintln!("registered at relay {relay}"),
         Event::PipeOpen => eprintln!("relay opened a pipe to the peer"),
         Event::HandshakeSent { attempt } => eprintln!("handshake sent (attempt {attempt})"),
-        Event::Secure { remote, handshake_hash } => {
+        Event::Secure { remote, handshake_hash, .. } => {
             eprintln!("SECURE with {remote}, session {}", hex::encode(&handshake_hash[..8]))
         }
         Event::Incoming => eprintln!("incoming call"),

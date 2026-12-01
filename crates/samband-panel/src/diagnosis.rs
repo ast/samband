@@ -124,7 +124,7 @@ pub(crate) fn diagnose(panel: &Panel, prev: Option<&Stats>) -> Diagnosis {
 mod tests {
     use std::time::Duration;
 
-    use samband_core::{Event, PlayoutStats, Report, Route};
+    use samband_core::{Event, PlayoutStats, Report};
 
     use super::*;
 
@@ -157,7 +157,7 @@ mod tests {
 
     fn in_call() -> Panel {
         let mut panel = Panel::new(Duration::from_millis(200));
-        panel.begin(Role::Caller, Route::Direct { remote: None }, [1; 32], true);
+        panel.begin(Role::Caller, "DIRECT", false, Some([1; 32]));
         panel.apply(&Event::Accepted);
         panel.apply(&Event::Stats(stats()));
         panel
@@ -228,7 +228,7 @@ mod tests {
     fn states_before_and_after_a_call() {
         let mut panel = Panel::new(Duration::from_millis(200));
         assert_eq!(panel.diagnosis.severity, Severity::Nominal); // default, before begin()
-        panel.begin(Role::Caller, Route::Direct { remote: None }, [1; 32], false);
+        panel.begin(Role::Caller, "DIRECT", false, Some([1; 32]));
         panel.apply(&Event::HandshakeSent { attempt: 3 });
         assert_eq!(panel.diagnosis.severity, Severity::Warning);
         panel.ended(EndReason::NoAnswer);

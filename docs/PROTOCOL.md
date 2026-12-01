@@ -358,12 +358,23 @@ for a call: relays are independent, share no state, and are interchangeable
 (section 8.1). A contact address names the client and every way to reach it:
 
 ```
-samband:<client public key>?r=<relay key>@<host>:<port>&r=...&d=<host>:<port>
+samband:<client public key>?n=<name>&d=<host[:port]>&r=<relay key>@<host[:port]>&s=<secret>
 ```
 
-with keys in unpadded base32 (RFC 4648), any number of `r` (relay) entries
-and optional `d` (direct) entries: addresses where the client itself listens
-for HS_INIT, for a station with a public address or forwarded port.
+Keys are unpadded base32 (RFC 4648). All parameters are optional and `d` and
+`r` may repeat:
+
+- `d`: a direct address, where the client itself listens for HS_INIT (a
+  station with a public address or forwarded port);
+- `r`: a relay the client is registered with;
+- `n`: what the station calls itself, a display hint that is not
+  authenticated;
+- `s`: a pairing secret (section 9.1). A string with `s` is a **pairing
+  string** and must be handled as a secret.
+
+Bytes other than letters, digits and `-._:[]` in names and hosts are
+percent-encoded. Unknown parameters MUST be ignored. A client that listens
+directly and is registered with a relay answers calls arriving either way.
 
 **Default ports.** When an address omits the port, a relay is on UDP port
 7919 and a client's direct listener on UDP port 7927 (the 1000th and 1001st
@@ -462,13 +473,31 @@ The relay learns which keys register and which key calls which. It cannot
 read or undetectably alter calls. The reference relay keeps all state in
 memory and logs no keys unless asked to.
 
-## 9. Authenticating contacts (*Draft*, except 9.4)
+## 9. Authenticating contacts (*Draft*, except 9.1 and 9.4)
 
-### 9.1 Pairing in person
+### 9.1 Pairing by exchanging strings (*Stable*)
 
-The two devices exchange contact addresses and a random 32-byte pairing
-secret, for example by QR code. The secret becomes the PSK for all
-handshakes between them.
+One station creates a random 32-byte pairing secret and shows its pairing
+string: its contact address with the secret as `s` (section 8), as text and
+as a QR code. The other station takes it in and answers with its own address
+and the same secret. Each side now has the other's key, the ways to reach it
+and the shared secret, which becomes the PSK for all handshakes between them.
+
+The strings should travel over a channel an attacker cannot read: in person,
+or over something already trusted. Someone who reads a pairing string learns
+the secret but no private key, so they still cannot impersonate either
+station or read calls. What is lost is what the secret adds: protection of
+recorded calls against a later break of X25519, and against a stolen station
+key being used to impersonate the other side. A leaked string should be
+replaced by pairing again. A string that was altered in transit is a
+different matter: it can substitute the attacker's key, which is why the
+channel must at least be one the attacker cannot change (section 9.3 covers
+checking afterwards).
+
+A client MAY expire a pairing after a set time (the reference implementation
+defaults to 90 days) and refuse calls with that contact until the stations
+pair again with a new secret. This is local policy and needs no protocol
+support.
 
 ### 9.2 Pairing by short code
 

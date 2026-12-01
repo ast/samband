@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub use diagnosis::{Diagnosis, Severity};
-use samband_core::{EndReason, Event, PacketMark, Role, Route, Stats};
+use samband_core::{EndReason, Event, PacketMark, Role, Stats};
 
 /// Seconds of history the graphs keep.
 pub const HISTORY_SECONDS: f32 = 60.0;
@@ -137,10 +137,9 @@ pub struct Panel {
     pub role: Role,
     /// "DIRECT" or "RELAY", with the address in use.
     pub route: String,
-    /// Peer's static public key.
+    /// Static public key of the contact being called, or of the contact
+    /// that called once it is authenticated.
     pub peer: Option<[u8; 32]>,
-    /// A pairing secret is configured for this contact.
-    pub paired: bool,
     /// First bytes of the handshake hash, identifying this session.
     pub session_id: Option<[u8; 8]>,
     /// Timestamped steps of the current connection attempt, newest last.
@@ -181,7 +180,6 @@ impl Panel {
             role: Role::Listener,
             route: String::new(),
             peer: None,
-            paired: false,
             session_id: None,
             log: Vec::new(),
             stats: None,
@@ -203,20 +201,17 @@ impl Panel {
         }
     }
 
-    /// The engine is being started for a new listen or call.
-    pub fn begin(&mut self, role: Role, route: Route, peer: [u8; 32], paired: bool) {
+    /// The engine is being started for a new listen or call. `route` is
+    /// shown as given; `via_relay` means the relay has to answer first;
+    /// `peer` is the contact being called (a listener does not know yet).
+    pub fn begin(&mut self, role: Role, route: impl Into<String>, via_relay: bool, peer: Option<[u8; 32]>) {
         self.role = role;
-        self.peer = Some(peer);
-        self.paired = paired;
-        self.route = match route {
-            Route::Direct { remote: Some(addr) } => format!("DIRECT {addr}"),
-            Route::Direct { remote: None } => "DIRECT".into(),
-            Route::Relay { addr, .. } => format!("RELAY {addr}"),
-        };
-        self.link = match (role, route) {
-            (_, Route::Relay { .. }) => Link::Registering,
-            (Role::Listener, _) => Link::Standby,
-            (Role::Caller, _) => Link::Calling { attempt: 0 },
+        self.peer = peer;
+        self.route = route.into();
+        self.link = match (role, via_relay) {
+            (_, true) => Link::Registering,
+            (Role::Listener, false) => Link::Standby,
+            (Role::Caller, false) => Link::Calling { attempt: 0 },
         };
         self.session_id = None;
         self.stats = None;
@@ -267,7 +262,8 @@ impl Panel {
                 self.note(format!("handshake sent, attempt {attempt}"));
                 self.link = Link::Calling { attempt: *attempt };
             }
-            Event::Secure { remote, handshake_hash } => {
+            Event::Secure { peer, remote, handshake_hash } => {
+                self.peer = Some(*peer);
                 let mut id = [0u8; 8];
                 id.copy_from_slice(&handshake_hash[..8]);
                 self.session_id = Some(id);

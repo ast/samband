@@ -5,6 +5,7 @@
 //! callers pass bytes and timestamps in and get bytes out, which keeps the
 //! crate portable and fuzzable.
 
+pub mod address;
 pub mod base32;
 pub mod error;
 pub mod handshake;

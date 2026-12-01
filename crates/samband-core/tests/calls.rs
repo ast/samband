@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use samband_core::audio::{AudioSource, SourceRead};
-use samband_core::{CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Rate, Role, Route};
+use samband_core::{CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Peer, Rate, Role, Route};
 use samband_proto::totp;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -88,8 +88,7 @@ impl Pair {
         };
         CallConfig {
             identity,
-            peer,
-            psk: [9; 32],
+            peers: vec![Peer { key: peer, psk: [9; 32] }],
             role,
             route: Route::Direct { remote },
             bind: bind.parse().unwrap(),
@@ -265,5 +264,34 @@ async fn automatic_rate_steps_down_when_the_peer_reports_loss() {
     // must have moved to p2.
     let stepped = caller.wait_for(Duration::from_secs(12), |e| matches!(e, Event::Profile(_))).await;
     assert!(matches!(stepped, Some(Event::Profile(p)) if p.name == "p2"), "{stepped:?}");
+    caller.hang_up().await;
+}
+
+#[tokio::test]
+async fn a_listener_answers_its_contacts_and_nobody_else() {
+    let pair = Pair::new();
+    let (second, stranger) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let mut cfg = pair.config(Role::Listener, None, "127.0.0.1:0");
+    cfg.peers.push(Peer { key: *second.public(), psk: [4; 32] });
+    let mut listener = Station::start(cfg);
+    let address = listening_address(&mut listener).await;
+
+    let call_as = |identity: &Identity, psk: [u8; 32]| {
+        let mut cfg = pair.config(Role::Caller, Some(address), "127.0.0.1:0");
+        cfg.identity = identity.clone();
+        cfg.peers = vec![Peer { key: *pair.bob.public(), psk }];
+        Station::start(cfg)
+    };
+
+    // Someone who is not a contact gets no answer, even with a contact's secret.
+    let mut caller = call_as(&stranger, [4; 32]);
+    assert!(caller.wait_for(Duration::from_millis(1500), |e| matches!(e, Event::Secure { .. })).await.is_none());
+    caller.hang_up().await;
+
+    // The second contact is answered, and the listener says who it is.
+    let mut caller = call_as(&second, [4; 32]);
+    assert!(caller.wait_for(Duration::from_secs(5), |e| matches!(e, Event::Accepted)).await.is_some());
+    let secure = listener.wait_for(Duration::from_secs(1), |e| matches!(e, Event::Secure { .. })).await;
+    assert!(matches!(secure, Some(Event::Secure { peer, .. }) if peer == *second.public()));
     caller.hang_up().await;
 }
