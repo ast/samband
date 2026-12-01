@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 use crate::audio::{AudioSink, AudioSource, SourceRead};
-use crate::stats::{LevelMeter, LossWindow, Stats};
+use crate::stats::{LevelMeter, LossWindow, PacketMark, Stats};
 
 const TICK: Duration = Duration::from_millis(20);
 /// Links with multi-second round trips are a design target, so retries are slow.
@@ -22,7 +22,9 @@ const HANDSHAKE_RTO_MAX: Duration = Duration::from_secs(8);
 const HANDSHAKE_ATTEMPTS: u32 = 8;
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const REPORT_INTERVAL: Duration = Duration::from_secs(2);
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How long after the last media packet the peer still counts as talking.
+/// Longer than the longest packet interval.
+const RECEIVING_HOLD: Duration = Duration::from_millis(700);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANGUP_WAIT: Duration = Duration::from_secs(4);
 const IPV4_UDP_HEADERS: usize = 28;
@@ -61,11 +63,25 @@ pub struct CallConfig {
     pub playout_delay_ms: u32,
     /// Testing aid: drop this percentage of outgoing packets.
     pub drop_percent: u8,
+    /// Answer incoming calls without waiting for [`Command::Accept`].
+    pub auto_accept: bool,
+    /// Start in full duplex; otherwise simplex (push-to-talk).
+    pub duplex: bool,
+    /// How often [`Event::Stats`] is emitted.
+    pub stats_interval: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    /// Answer the incoming call announced by [`Event::Incoming`].
+    Accept,
     Hangup,
+    /// Push-to-talk key down or up. Only matters in simplex.
+    Talk(bool),
+    /// Switch between full duplex and simplex for both sides.
+    Duplex(bool),
+    /// Change the profile of what we send.
+    Profile(&'static Profile),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +108,12 @@ pub enum Event {
     HandshakeSent { attempt: u32 },
     /// Keys are agreed and the peer is proven present.
     Secure { remote: SocketAddr, handshake_hash: [u8; 32] },
+    /// The peer is calling and waits for [`Command::Accept`].
+    Incoming,
     /// The call was accepted; audio flows.
     Accepted,
+    /// The peer switched the call to duplex or simplex.
+    Mode { duplex: bool },
     /// The peer's address changed mid-call.
     Roamed { remote: SocketAddr },
     Stats(Stats),
@@ -162,6 +182,12 @@ struct Engine {
     playout: Playout,
     /// The source produced audio on the last tick, so a media packet is coming.
     sending_media: bool,
+    duplex: bool,
+    /// Push-to-talk key is down.
+    talk: bool,
+    /// When the peer's media last arrived.
+    last_media_rx: Option<Instant>,
+    rx_marks: Vec<PacketMark>,
     source_done: bool,
 
     // Control plane.
@@ -232,6 +258,10 @@ pub async fn run(
         last_rx: now,
         hangup_deadline: None,
         sending_media: false,
+        duplex: false,
+        talk: false,
+        last_media_rx: None,
+        rx_marks: Vec::new(),
         source_done: false,
         next_seq: 0,
         pending_calls: Vec::new(),
@@ -244,7 +274,7 @@ pub async fn run(
         report_at: now + REPORT_INTERVAL,
         rtt_ms: None,
         remote_report: None,
-        stats_at: now + STATS_INTERVAL,
+        stats_at: now,
         tx_bytes: 0,
         rx_bytes: 0,
         tx_packets: 0,
@@ -260,6 +290,8 @@ pub async fn run(
         rng: seed,
     };
 
+    engine.duplex = engine.cfg.duplex;
+    engine.stats_at = now + engine.cfg.stats_interval;
     match (engine.cfg.role, engine.cfg.route) {
         (_, Route::Relay { addr, key }) => {
             engine.relay = Some(RelayLink {
@@ -306,7 +338,7 @@ pub async fn run(
                 Err(e) => return Err(e),
             },
             command = commands.recv(), if commands_open => match command {
-                Some(Command::Hangup) => engine.begin_hangup(),
+                Some(command) => engine.on_command(command).await?,
                 None => { commands_open = false; None }
             },
         };
@@ -482,10 +514,52 @@ impl Engine {
             self.emit(Event::Secure { remote, handshake_hash: *session.handshake_hash() });
         }
         if self.cfg.role == Role::Listener {
-            // Auto-answer. A front end with a ring/answer step will gate this.
+            if self.cfg.auto_accept {
+                self.accept();
+            } else {
+                self.queue_call(CallOp::Ringing);
+                self.emit(Event::Incoming);
+            }
+        }
+    }
+
+    fn accept(&mut self) {
+        if self.cfg.role == Role::Listener && self.confirmed && !self.accepted {
             self.queue_call(CallOp::Accept);
+            self.queue_mode();
             self.set_accepted();
         }
+    }
+
+    fn queue_mode(&mut self) {
+        self.queue_call(CallOp::Mode {
+            duplex: self.duplex,
+            tfs: false,
+            tfs_len: 0,
+            tfs_interval_ms: 0,
+        });
+    }
+
+    async fn on_command(&mut self, command: Command) -> io::Result<Option<EndReason>> {
+        match command {
+            Command::Accept => self.accept(),
+            Command::Hangup => return Ok(self.begin_hangup()),
+            Command::Talk(down) => self.talk = down,
+            Command::Duplex(duplex) => {
+                if self.duplex != duplex {
+                    self.duplex = duplex;
+                    if self.accepted {
+                        self.queue_mode();
+                    }
+                }
+            }
+            Command::Profile(profile) => {
+                if let Some(media) = self.packetizer.set_profile(profile).map_err(io::Error::other)? {
+                    self.send_records(&[Record::Media(media)]).await?;
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn set_accepted(&mut self) {
@@ -639,17 +713,26 @@ impl Engine {
         if wire::channel(packet).ok() != expected {
             return Ok(None);
         }
+        let highest_before = session.highest_received();
         let opened = match session.open(packet) {
             Ok(opened) => opened,
-            Err(samband_proto::Error::Replay) => {
-                self.replays += 1;
-                return Ok(None);
-            }
-            Err(_) => {
-                self.auth_failures += 1;
+            Err(e) => {
+                match e {
+                    samband_proto::Error::Replay => self.replays += 1,
+                    _ => self.auth_failures += 1,
+                }
+                self.rx_marks.push(PacketMark::Rejected);
                 return Ok(None);
             }
         };
+        match highest_before {
+            Some(highest) if opened.counter < highest => self.rx_marks.push(PacketMark::Reordered),
+            _ => {
+                let gap = opened.counter - highest_before.map_or(0, |h| h + 1);
+                self.rx_marks.extend(std::iter::repeat_n(PacketMark::Lost, gap.min(500) as usize));
+                self.rx_marks.push(PacketMark::Received);
+            }
+        }
         let now = Instant::now();
         self.last_rx = now;
         self.rx_packets += 1;
@@ -670,6 +753,7 @@ impl Engine {
             match rec {
                 Record::Media(media) => {
                     self.update_jitter(now, media.timestamp);
+                    self.last_media_rx = (!media.end).then_some(now);
                     self.playout.insert(&media);
                 }
                 Record::Report(report) => self.remote_report = Some(report),
@@ -679,7 +763,13 @@ impl Engine {
                         match op {
                             CallOp::Accept => self.set_accepted(),
                             CallOp::Hangup { .. } | CallOp::Reject { .. } => remote_hangup = true,
-                            CallOp::Ringing | CallOp::Mode { .. } => {}
+                            CallOp::Mode { duplex, .. } => {
+                                if self.duplex != duplex {
+                                    self.duplex = duplex;
+                                    self.emit(Event::Mode { duplex });
+                                }
+                            }
+                            CallOp::Ringing => {}
                         }
                     }
                 }
@@ -829,10 +919,17 @@ impl Engine {
         let mut media = None;
         if self.accepted && self.hangup_deadline.is_none() && !self.source_done {
             let mut chunk = [0i16; CHUNK];
-            let read = self.source.as_mut().map_or(SourceRead::Pending, |s| s.read(&mut chunk));
+            let mut read = self.source.as_mut().map_or(SourceRead::Pending, |s| s.read(&mut chunk));
+            if matches!(read, SourceRead::Chunk) {
+                self.mic_level.feed(&chunk);
+                // In simplex the microphone is only on the air while the
+                // talk key is held.
+                if !self.duplex && !self.talk {
+                    read = SourceRead::Pending;
+                }
+            }
             match read {
                 SourceRead::Chunk => {
-                    self.mic_level.feed(&chunk);
                     self.sending_media = true;
                     media = self.packetizer.push(&chunk).map_err(io::Error::other)?;
                 }
@@ -880,8 +977,8 @@ impl Engine {
     }
 
     fn emit_stats(&mut self, now: Instant) {
-        let interval = (now - (self.stats_at - STATS_INTERVAL)).as_secs_f32();
-        self.stats_at = now + STATS_INTERVAL;
+        let interval = (now - (self.stats_at - self.cfg.stats_interval)).as_secs_f32();
+        self.stats_at = now + self.cfg.stats_interval;
         let bps = |bytes: usize| (bytes as f32 * 8.0 / interval) as u32;
         let highest = self.session.as_ref().and_then(Session::highest_received);
         let (expected, received) = self.stats_loss.take(highest);
@@ -906,6 +1003,10 @@ impl Engine {
             remote: self.remote_report,
             mic_dbfs: self.mic_level.take_dbfs(),
             speaker_dbfs: self.speaker_level.take_dbfs(),
+            duplex: self.duplex,
+            transmitting: self.sending_media,
+            receiving: self.last_media_rx.is_some_and(|t| now.duration_since(t) < RECEIVING_HOLD),
+            rx_marks: std::mem::take(&mut self.rx_marks),
         };
         self.emit(Event::Stats(stats));
     }

@@ -42,6 +42,22 @@
             mainProgram = "samband";
           };
         };
+        # The instrument panel.
+        samband-gtk = pkgs.rustPlatform.buildRustPackage {
+          pname = "samband-gtk";
+          version = "0.1.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "samband-gtk" ];
+          cargoTestFlags = [ "-p" "samband-panel" ];
+          nativeBuildInputs = with pkgs; [ pkg-config cmake wrapGAppsHook4 ];
+          buildInputs = with pkgs; [ gtk4 libopus codec2 alsa-lib ];
+          meta = {
+            description = "Samband instrument panel (GTK4)";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "samband-gtk";
+          };
+        };
         default = sambandd;
       });
 

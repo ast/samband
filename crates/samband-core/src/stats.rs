@@ -5,6 +5,18 @@ use std::time::Duration;
 use samband_media::PlayoutStats;
 use samband_proto::Report;
 
+/// What happened to one packet slot of the incoming stream, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketMark {
+    Received,
+    /// A counter that never arrived (so far).
+    Lost,
+    /// Arrived after packets with higher counters.
+    Reordered,
+    /// Failed authentication or was a replay.
+    Rejected,
+}
+
 #[derive(Debug, Clone)]
 pub struct Stats {
     /// Time since the session became secure.
@@ -33,6 +45,14 @@ pub struct Stats {
     /// Peak levels over the last interval in dBFS; `None` when no audio.
     pub mic_dbfs: Option<f32>,
     pub speaker_dbfs: Option<f32>,
+    /// Full duplex (both sides talk) or simplex (push-to-talk).
+    pub duplex: bool,
+    /// We are sending audio right now.
+    pub transmitting: bool,
+    /// The peer's audio arrived within the last moments.
+    pub receiving: bool,
+    /// Incoming packets since the previous `Stats`, oldest first.
+    pub rx_marks: Vec<PacketMark>,
 }
 
 /// Tracks the peak of the audio that passed since the last reading.

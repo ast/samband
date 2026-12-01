@@ -1,0 +1,17 @@
+[package]
+name = "samband-gtk"
+description = "Samband instrument panel for Linux (GTK4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-core = { path = "../../crates/samband-core" }
+samband-panel = { path = "../../crates/samband-panel" }
+samband-platform = { path = "../../crates/samband-platform" }
+samband-proto = { path = "../../crates/samband-proto" }
+gtk = { package = "gtk4", version = "0.11" }
+cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+hex = "0.4"

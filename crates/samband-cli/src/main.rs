@@ -197,6 +197,9 @@ fn call(role: Role, remote: Option<SocketAddr>, opts: CallOpts) -> Result<(), St
         profile,
         playout_delay_ms: opts.playout_delay,
         drop_percent: opts.drop,
+        auto_accept: true,
+        duplex: true,
+        stats_interval: Duration::from_secs(1),
     };
 
     // Keeps the sound devices open for the duration of the call.
@@ -266,7 +269,9 @@ fn print_event(event: &Event) {
         Event::Secure { remote, handshake_hash } => {
             eprintln!("SECURE with {remote}, session {}", hex::encode(&handshake_hash[..8]))
         }
+        Event::Incoming => eprintln!("incoming call"),
         Event::Accepted => eprintln!("call accepted"),
+        Event::Mode { duplex } => eprintln!("peer switched to {}", if *duplex { "duplex" } else { "simplex" }),
         Event::Roamed { remote } => eprintln!("peer moved to {remote}"),
         Event::Stats(stats) => print_stats(stats),
     }

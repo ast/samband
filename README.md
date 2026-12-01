@@ -11,13 +11,14 @@ test vectors in `docs/test-vectors/`, so other clients can be written.
 ## Status
 
 Working: the protocol core, six bitrate profiles, direct calls, calls through
-a relay, the relay server, and a command-line client with WAV or live audio.
+a relay, the relay server, a command-line client with WAV or live audio, and
+the GTK4 instrument panel with push-to-talk and duplex.
 
-Not yet built: the GTK4 instrument-panel application, pairing (QR, short
-code), SAS, TOTP call-in codes, constant-rate mode, automatic bitrate
-adaptation, the YubiKey ignition key, multi-relay failover and the direct
-path upgrade for relayed calls. The CLI answers calls automatically and keeps
-keys in plain files.
+Not yet built: pairing (QR, short code), SAS, TOTP call-in codes,
+constant-rate mode, automatic bitrate adaptation, the YubiKey ignition key,
+zeroize, start-up self-test, multi-relay failover and the direct path upgrade
+for relayed calls. Keys are kept in plain files, and the panel holds one
+contact.
 
 ## Build
 
@@ -65,6 +66,34 @@ time, playout buffer, concealment, authentication failures, what the peer
 reports about our stream, and audio levels. Use a headset: there is no echo
 cancellation yet.
 
+## Instrument panel
+
+```sh
+samband-gtk            # stand by for calls
+samband-gtk --call     # call the configured contact at once
+```
+
+SETUP holds this station's public key (give it to the contact), the contact's
+key, an optional pairing secret, and how to reach the contact: a direct
+address, a relay, or both. With a relay set the station registers there and
+waits; otherwise it listens on UDP 7927. CALL uses the direct address when
+there is one and the relay otherwise.
+
+The panel shows the link state and the authenticated contact, microphone and
+speaker levels, wire bitrates, loss in both directions, round trip, jitter
+and playout buffer with 60 s of history, a strip of the most recent incoming
+packets (received, lost, reordered, rejected), integrity counters, a
+timestamped log of the connection, and one line saying what is wrong, if
+anything. In simplex, hold the TALK button or the space bar to transmit.
+
+The microphone and speaker are opened only while a call is up. The key is in
+`~/.local/share/samband/identity.key` and the settings in
+`~/.config/samband/settings.conf`; `SAMBAND_HOME` moves both, which lets two
+stations run on one machine (with `SAMBAND_PORT` for the second listener).
+
+`cargo run -p samband-gtk --example render -- panel.png lossy` draws the
+panel to an image with synthetic data.
+
 ## Relay
 
 `sambandd` is a single small binary with no state beyond its key file.
@@ -109,7 +138,9 @@ keys or audio.
 | `crates/samband-media` | Codecs, profiles, packetiser, playout buffer |
 | `crates/samband-core` | Call engine, platform-neutral |
 | `crates/samband-platform` | Desktop audio (cpal) |
+| `crates/samband-panel` | Panel view model and diagnosis rules, no toolkit |
 | `crates/samband-cli` | `samband` command-line client |
+| `apps/linux-gtk` | `samband-gtk` instrument panel |
 | `crates/samband-relay` | `sambandd` |
 | `nix/module.nix` | NixOS module for the relay |
 

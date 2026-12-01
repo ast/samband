@@ -52,17 +52,41 @@ impl Packetizer {
         self.clock = self.clock.wrapping_add(1);
     }
 
-    /// End the talk burst: whatever is pending is completed with silence and
-    /// returned with the end flag set.
+    /// End the talk burst: whatever is pending is sent as a short packet
+    /// (completed with silence to a whole codec frame) with the end flag set.
     pub fn finish(&mut self) -> Result<Option<Media>> {
         if self.pending.is_empty() {
             self.in_burst = false;
             return Ok(None);
         }
-        self.pending.resize(self.profile.packet_units() * CHUNK, 0);
+        let frame = self.encoder.frame_units() * CHUNK;
+        let padded = self.pending.len().div_ceil(frame) * frame;
+        // The padding occupies media time too.
+        self.clock = self.clock.wrapping_add(((padded - self.pending.len()) / CHUNK) as u16);
+        self.pending.resize(padded, 0);
         let record = self.emit(true)?;
         self.in_burst = false;
         Ok(Some(record))
+    }
+
+    /// Change profile. Audio pending under the old profile is returned as a
+    /// short packet; the media clock carries on.
+    pub fn set_profile(&mut self, profile: &'static Profile) -> Result<Option<Media>> {
+        let encoder = Encoder::new(profile)?;
+        let flushed = if self.pending.is_empty() {
+            None
+        } else {
+            let in_burst = self.in_burst;
+            let record = self.finish()?.map(|mut m| {
+                m.end = false;
+                m
+            });
+            self.in_burst = in_burst;
+            record
+        };
+        self.profile = profile;
+        self.encoder = encoder;
+        Ok(flushed)
     }
 
     fn emit(&mut self, end: bool) -> Result<Media> {

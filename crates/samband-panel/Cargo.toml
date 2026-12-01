@@ -1,0 +1,10 @@
+[package]
+name = "samband-panel"
+description = "UI-neutral view model for the Samband instrument panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-core = { path = "../samband-core" }

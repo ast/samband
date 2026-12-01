@@ -45,8 +45,18 @@ impl Encoder {
         Ok(Encoder { inner })
     }
 
-    /// Encode one packet's worth of audio (`profile.packet_units() * CHUNK`
-    /// samples) into the `frames` field of a media record.
+    /// Length of one codec frame in 20 ms units. Audio handed to
+    /// [`encode`](Self::encode) must be a whole number of frames.
+    pub fn frame_units(&self) -> usize {
+        match &self.inner {
+            Enc::Codec2 { codec, .. } => codec.samples_per_frame() * C2_RATIO / CHUNK,
+            Enc::Opus { .. } => 1,
+        }
+    }
+
+    /// Encode audio (normally `profile.packet_units() * CHUNK` samples, less
+    /// for the last packet of a burst) into the `frames` field of a media
+    /// record.
     pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
         match &mut self.inner {
             Enc::Codec2 { codec, down } => {
