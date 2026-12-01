@@ -10,3 +10,6 @@ license.workspace = true
 samband-proto = { path = "../samband-proto" }
 samband-media = { path = "../samband-media" }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }

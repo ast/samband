@@ -5,8 +5,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use samband_media::codec::Decoder;
-use samband_media::{CHUNK, Packetizer, Playout, Profile};
-use samband_proto::record::{self, Call, CallOp, Record, Report};
+use samband_media::{CHUNK, Packetizer, Playout, Profile, RateController};
+use samband_proto::record::{self, Call, CallOp, Media, Record, Report};
+use samband_proto::totp;
 use samband_proto::{Extensions, Flavor, Identity, InitHello, Initiator, RespHello, Responder, Session, wire};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -49,6 +50,36 @@ pub enum Route {
     Relay { addr: SocketAddr, key: [u8; 32] },
 }
 
+/// The call-in secret a listener checks callers' codes against, with the
+/// memory that makes each code good for one call only. Keep one instance
+/// for as long as the station runs and hand it to every listen.
+pub struct CallIn {
+    secret: Vec<u8>,
+    state: std::sync::Mutex<CallInState>,
+}
+
+#[derive(Default)]
+struct CallInState {
+    /// Time step of the newest code that led to an established call.
+    used_step: Option<u64>,
+    failures: Vec<Instant>,
+}
+
+impl CallIn {
+    pub fn new(secret: Vec<u8>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(CallIn { secret, state: Default::default() })
+    }
+}
+
+/// How the bitrate profile of what we send is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    /// Always this profile.
+    Fixed(&'static Profile),
+    /// Follow the peer's loss reports, never above `cap`.
+    Auto { cap: &'static Profile },
+}
+
 pub struct CallConfig {
     pub identity: Identity,
     /// The contact's static public key. Nobody else is answered.
@@ -58,7 +89,13 @@ pub struct CallConfig {
     pub role: Role,
     pub route: Route,
     pub bind: SocketAddr,
-    pub profile: &'static Profile,
+    pub rate: Rate,
+    /// Constant-rate transmission: hide talk patterns from observers.
+    pub tfs: bool,
+    /// Caller: the current call-in code, if the peer requires one.
+    pub totp_code: Option<u32>,
+    /// Listener: require a valid call-in code.
+    pub call_in: Option<std::sync::Arc<CallIn>>,
     /// Playout buffer start delay.
     pub playout_delay_ms: u32,
     /// Testing aid: drop this percentage of outgoing packets.
@@ -80,8 +117,10 @@ pub enum Command {
     Talk(bool),
     /// Switch between full duplex and simplex for both sides.
     Duplex(bool),
-    /// Change the profile of what we send.
-    Profile(&'static Profile),
+    /// Change how the profile of what we send is chosen.
+    Rate(Rate),
+    /// Constant-rate transmission on or off, for both sides.
+    Tfs(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +151,12 @@ pub enum Event {
     Incoming,
     /// The call was accepted; audio flows.
     Accepted,
-    /// The peer switched the call to duplex or simplex.
-    Mode { duplex: bool },
+    /// The peer changed the call's mode.
+    Mode { duplex: bool, tfs: bool },
+    /// Rate control changed the profile of what we send.
+    Profile(&'static Profile),
+    /// A call attempt from the contact was refused.
+    Refused { reason: &'static str },
     /// The peer's address changed mid-call.
     Roamed { remote: SocketAddr },
     Stats(Stats),
@@ -125,6 +168,32 @@ enum Phase {
     /// Caller waiting for HS_RESP.
     Calling { handshake: Box<Initiator>, attempt: u32, rto: Duration, retry_at: Instant },
     Active,
+}
+
+/// Plaintext bytes a constant-rate packet reserves for control records
+/// beside the media record. Control that does not fit waits a packet.
+const TFS_CONTROL_ROOM: usize = 12;
+/// Wrong call-in codes tolerated per window before attempts are ignored.
+const TOTP_MAX_FAILURES: usize = 5;
+const TOTP_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+
+/// Constant-rate sending: one packet of `len` plaintext bytes every
+/// `interval_units` ticks, whatever there is to say.
+struct Tfs {
+    len: usize,
+    interval_units: u32,
+    countdown: u32,
+    media: std::collections::VecDeque<Media>,
+    /// Control records that did not fit yet.
+    deferred: Vec<Record>,
+}
+
+impl Tfs {
+    fn for_profile(profile: &Profile) -> (usize, u32) {
+        let payload = (profile.codec_bitrate() * profile.packet_ms).div_ceil(8000) as usize;
+        // Media record in length form (2 + 3 header bytes) plus control room.
+        (5 + payload + TFS_CONTROL_ROOM, profile.packet_units() as u32)
+    }
 }
 
 const RELAY_KEEPALIVE: Duration = Duration::from_secs(25);
@@ -182,6 +251,12 @@ struct Engine {
     playout: Playout,
     /// The source produced audio on the last tick, so a media packet is coming.
     sending_media: bool,
+    rate_control: Option<RateController>,
+    tfs_wanted: bool,
+    tfs: Option<Tfs>,
+    /// Time step of the call-in code of the session being set up; it is
+    /// marked used once that session is confirmed.
+    totp_pending_step: Option<u64>,
     duplex: bool,
     /// Push-to-talk key is down.
     talk: bool,
@@ -239,8 +314,17 @@ pub async fn run(
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
     let media_err = |e: samband_media::Error| io::Error::other(e);
 
+    let rate_control = match cfg.rate {
+        Rate::Fixed(_) => None,
+        Rate::Auto { cap } => Some(RateController::new(cap)),
+    };
+    let first_profile = match (&rate_control, cfg.rate) {
+        (Some(control), _) => control.profile(),
+        (None, Rate::Fixed(profile)) => profile,
+        (None, Rate::Auto { cap }) => cap,
+    };
     let mut engine = Engine {
-        packetizer: Packetizer::new(cfg.profile).map_err(media_err)?,
+        packetizer: Packetizer::new(first_profile).map_err(media_err)?,
         playout: Playout::new(cfg.playout_delay_ms),
         cfg,
         socket,
@@ -258,6 +342,10 @@ pub async fn run(
         last_rx: now,
         hangup_deadline: None,
         sending_media: false,
+        rate_control: None,
+        tfs_wanted: false,
+        tfs: None,
+        totp_pending_step: None,
         duplex: false,
         talk: false,
         last_media_rx: None,
@@ -291,6 +379,8 @@ pub async fn run(
     };
 
     engine.duplex = engine.cfg.duplex;
+    engine.tfs_wanted = engine.cfg.tfs;
+    engine.rate_control = rate_control;
     engine.stats_at = now + engine.cfg.stats_interval;
     match (engine.cfg.role, engine.cfg.route) {
         (_, Route::Relay { addr, key }) => {
@@ -415,7 +505,11 @@ impl Engine {
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
-            ext: Extensions { modes: Some(Decoder::supported_modes()), ..Default::default() },
+            ext: Extensions {
+                modes: Some(Decoder::supported_modes()),
+                totp: self.cfg.totp_code,
+                ..Default::default()
+            },
         };
         let (handshake, packet) = Initiator::start(
             Flavor::Peer,
@@ -489,6 +583,7 @@ impl Engine {
         if responder.remote_static() != &self.cfg.peer || hello.timestamp_ms <= self.last_init_timestamp {
             return Ok(());
         }
+        let Ok(totp_step) = self.check_call_in_code(hello.ext.totp) else { return Ok(()) };
         let resp = RespHello {
             channel: self.channel_id(),
             ext: Extensions { modes: Some(Decoder::supported_modes()), ..Default::default() },
@@ -496,6 +591,7 @@ impl Engine {
         let (session, answer) =
             responder.respond(Some(&self.cfg.psk), &resp).map_err(Self::proto_err)?;
         self.last_init_timestamp = hello.timestamp_ms;
+        self.totp_pending_step = totp_step;
         self.remote = Some(from);
         if let Some(relay) = &mut self.relay {
             relay.pipe = pipe;
@@ -504,11 +600,41 @@ impl Engine {
         self.send_raw(&answer).await
     }
 
+    /// Listener: check the caller's call-in code, if we require one. `Ok`
+    /// carries the time step the code belongs to; `Err` means refuse
+    /// silently (an answer would tell a guesser too much).
+    fn check_call_in_code(&mut self, code: Option<u32>) -> Result<Option<u64>, ()> {
+        let Some(call_in) = self.cfg.call_in.clone() else { return Ok(None) };
+        let mut state = call_in.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        state.failures.retain(|t| now.duration_since(*t) < TOTP_FAILURE_WINDOW);
+        if state.failures.len() >= TOTP_MAX_FAILURES {
+            self.emit(Event::Refused { reason: "too many wrong call-in codes; ignoring attempts for a while" });
+            return Err(());
+        }
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let step = code.and_then(|code| totp::matching_step(&call_in.secret, unix, code));
+        let reason = match step {
+            None if code.is_none() => "caller sent no call-in code",
+            None => "wrong call-in code",
+            // A code is good for one call. (Retries of the same unanswered
+            // attempt are fine: it only counts once the session is up.)
+            Some(step) if state.used_step.is_some_and(|used| step <= used) => "call-in code already used",
+            Some(step) => return Ok(Some(step)),
+        };
+        state.failures.push(now);
+        self.emit(Event::Refused { reason });
+        Err(())
+    }
+
     fn mark_confirmed(&mut self) {
         if self.confirmed {
             return;
         }
         self.confirmed = true;
+        if let (Some(step), Some(call_in)) = (self.totp_pending_step.take(), &self.cfg.call_in) {
+            call_in.state.lock().unwrap_or_else(|e| e.into_inner()).used_step = Some(step);
+        }
         self.secure_since = Some(Instant::now());
         if let (Some(session), Some(remote)) = (&self.session, self.remote) {
             self.emit(Event::Secure { remote, handshake_hash: *session.handshake_hash() });
@@ -526,18 +652,104 @@ impl Engine {
     fn accept(&mut self) {
         if self.cfg.role == Role::Listener && self.confirmed && !self.accepted {
             self.queue_call(CallOp::Accept);
-            self.queue_mode();
             self.set_accepted();
+            // The answering side states the call's mode.
+            self.queue_mode();
         }
     }
 
     fn queue_mode(&mut self) {
-        self.queue_call(CallOp::Mode {
-            duplex: self.duplex,
-            tfs: false,
-            tfs_len: 0,
-            tfs_interval_ms: 0,
-        });
+        let (tfs_len, tfs_interval_ms) = match &self.tfs {
+            Some(tfs) => (tfs.len as u16, (tfs.interval_units * 20) as u16),
+            None => (0, 0),
+        };
+        self.queue_call(CallOp::Mode { duplex: self.duplex, tfs: self.tfs.is_some(), tfs_len, tfs_interval_ms });
+    }
+
+    /// Bring constant-rate sending in line with what is wanted and with the
+    /// current profile.
+    fn update_tfs(&mut self) {
+        if !(self.tfs_wanted && self.accepted) {
+            self.tfs = None;
+            return;
+        }
+        let (len, interval_units) = Tfs::for_profile(self.packetizer.profile());
+        match &mut self.tfs {
+            Some(tfs) => {
+                tfs.len = len;
+                tfs.interval_units = interval_units;
+                tfs.countdown = tfs.countdown.min(interval_units);
+            }
+            None => {
+                self.tfs = Some(Tfs {
+                    len,
+                    interval_units,
+                    countdown: interval_units,
+                    media: Default::default(),
+                    deferred: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Hand a finished media record to the wire: at once, or into the next
+    /// constant-rate slot.
+    async fn send_media(&mut self, media: Media, now: Instant) -> io::Result<()> {
+        if let Some(tfs) = &mut self.tfs {
+            tfs.media.push_back(media);
+            // Never let delay build up: with a queue this long something is
+            // producing faster than the slots drain.
+            while tfs.media.len() > 3 {
+                tfs.media.pop_front();
+            }
+            return Ok(());
+        }
+        let mut records = self.due_control(now);
+        records.push(Record::Media(media));
+        self.send_records(&records).await
+    }
+
+    /// Send this constant-rate slot's packet: due control, one media record
+    /// if there is one, and padding up to the fixed length.
+    async fn send_tfs_slot(&mut self, now: Instant) -> io::Result<()> {
+        let fresh = self.due_control(now);
+        let Some(tfs) = &mut self.tfs else { return Ok(()) };
+        let mut control = std::mem::take(&mut tfs.deferred);
+        control.extend(fresh);
+        let media = tfs.media.pop_front().map(Record::Media);
+        let len = tfs.len;
+        let plaintext = loop {
+            let records: Vec<Record> = control.iter().cloned().chain(media.clone()).collect();
+            match record::encode_padded(&records, len) {
+                Ok(plaintext) => break plaintext,
+                // Too much for one packet: the newest control waits.
+                Err(_) => match control.pop() {
+                    Some(late) => tfs.deferred.insert(0, late),
+                    // Media alone exceeds the slot (profile just changed):
+                    // send it as it is rather than lose audio.
+                    None => break record::encode(&records).map_err(Self::proto_err)?,
+                },
+            }
+        };
+        let Some(session) = &mut self.session else { return Ok(()) };
+        let packet = session.seal(&plaintext).map_err(Self::proto_err)?;
+        self.send_raw(&packet).await
+    }
+
+    async fn switch_profile(&mut self, profile: &'static Profile, now: Instant) -> io::Result<()> {
+        if profile.name == self.packetizer.profile().name {
+            return Ok(());
+        }
+        let flushed = self.packetizer.set_profile(profile).map_err(io::Error::other)?;
+        if let Some(media) = flushed {
+            self.send_media(media, now).await?;
+        }
+        if self.tfs.is_some() {
+            self.update_tfs();
+            self.queue_mode();
+        }
+        self.emit(Event::Profile(profile));
+        Ok(())
     }
 
     async fn on_command(&mut self, command: Command) -> io::Result<Option<EndReason>> {
@@ -553,9 +765,26 @@ impl Engine {
                     }
                 }
             }
-            Command::Profile(profile) => {
-                if let Some(media) = self.packetizer.set_profile(profile).map_err(io::Error::other)? {
-                    self.send_records(&[Record::Media(media)]).await?;
+            Command::Rate(Rate::Fixed(profile)) => {
+                self.rate_control = None;
+                self.switch_profile(profile, Instant::now()).await?;
+            }
+            Command::Rate(Rate::Auto { cap }) => {
+                // Keep the controller's state unless the cap itself changed.
+                if self.rate_control.as_ref().is_none_or(|c| c.cap().name != cap.name) {
+                    let control = RateController::new(cap);
+                    let start = control.profile();
+                    self.rate_control = Some(control);
+                    self.switch_profile(start, Instant::now()).await?;
+                }
+            }
+            Command::Tfs(on) => {
+                if self.tfs_wanted != on {
+                    self.tfs_wanted = on;
+                    if self.accepted {
+                        self.update_tfs();
+                        self.queue_mode();
+                    }
                 }
             }
         }
@@ -565,6 +794,7 @@ impl Engine {
     fn set_accepted(&mut self) {
         if !self.accepted {
             self.accepted = true;
+            self.update_tfs();
             self.emit(Event::Accepted);
         }
     }
@@ -749,6 +979,7 @@ impl Engine {
         // Unknown or malformed contents of an authentic packet are ignored.
         let records = record::decode(&opened.plaintext).unwrap_or_default();
         let mut remote_hangup = false;
+        let accepted_before = self.accepted;
         for rec in records {
             match rec {
                 Record::Media(media) => {
@@ -756,17 +987,30 @@ impl Engine {
                     self.last_media_rx = (!media.end).then_some(now);
                     self.playout.insert(&media);
                 }
-                Record::Report(report) => self.remote_report = Some(report),
+                Record::Report(report) => {
+                    self.remote_report = Some(report);
+                    if report.expected > 0
+                        && let Some(control) = &mut self.rate_control
+                    {
+                        let lost = f32::from(report.expected.saturating_sub(report.received));
+                        if let Some(profile) = control.on_report(100.0 * lost / f32::from(report.expected)) {
+                            self.switch_profile(profile, now).await?;
+                        }
+                    }
+                }
                 Record::Call(Call { seq, op }) => {
                     self.acks.push(seq);
                     if !std::mem::replace(&mut self.seen_seq[usize::from(seq)], true) {
                         match op {
                             CallOp::Accept => self.set_accepted(),
                             CallOp::Hangup { .. } | CallOp::Reject { .. } => remote_hangup = true,
-                            CallOp::Mode { duplex, .. } => {
-                                if self.duplex != duplex {
+                            CallOp::Mode { duplex, tfs, .. } => {
+                                // One switch sets both directions.
+                                if self.duplex != duplex || self.tfs_wanted != tfs {
                                     self.duplex = duplex;
-                                    self.emit(Event::Mode { duplex });
+                                    self.tfs_wanted = tfs;
+                                    self.update_tfs();
+                                    self.emit(Event::Mode { duplex, tfs });
                                 }
                             }
                             CallOp::Ringing => {}
@@ -790,9 +1034,18 @@ impl Engine {
                 | Record::Unavailable { .. } => {}
             }
         }
+        // The answering side's MODE (normally in the same packet as its
+        // ACCEPT) sets the call's mode. If we want constant rate and it did
+        // not ask for it, ask now.
+        if !accepted_before && self.accepted && self.cfg.role == Role::Caller && self.cfg.tfs && self.tfs.is_none() {
+            self.tfs_wanted = true;
+            self.update_tfs();
+            self.queue_mode();
+        }
         if remote_hangup {
             // Acknowledge before leaving so the peer can stop retransmitting.
-            self.flush_control(now).await?;
+            let records = self.due_control(now);
+            self.send_records(&records).await?;
             return Ok(Some(EndReason::RemoteHangup));
         }
         if self.hangup_deadline.is_some() && self.pending_calls.is_empty() {
@@ -878,8 +1131,12 @@ impl Engine {
             || self.pending_calls.iter().any(|p| p.sent_at.is_none_or(|at| now.duration_since(at) >= rto))
     }
 
-    /// Send whatever control is due in a packet of its own.
+    /// Send whatever control is due in a packet of its own. In constant-rate
+    /// mode nothing is sent outside the slots; control waits for the next.
     async fn flush_control(&mut self, now: Instant) -> io::Result<()> {
+        if self.tfs.is_some() {
+            return Ok(());
+        }
         let records = self.due_control(now);
         self.send_records(&records).await
     }
@@ -963,11 +1220,16 @@ impl Engine {
         // instead of costing a packet of its own: on a 2.4 kbit/s link every
         // extra packet is 49 bytes of pure overhead.
         if let Some(media) = media {
-            let mut records = self.due_control(now);
-            records.push(Record::Media(media));
-            self.send_records(&records).await?;
-        } else if !self.sending_media && self.control_is_due(now) {
+            self.send_media(media, now).await?;
+        } else if self.tfs.is_none() && !self.sending_media && self.control_is_due(now) {
             self.flush_control(now).await?;
+        }
+        if let Some(tfs) = &mut self.tfs {
+            tfs.countdown = tfs.countdown.saturating_sub(1);
+            if tfs.countdown == 0 {
+                tfs.countdown = tfs.interval_units;
+                self.send_tfs_slot(now).await?;
+            }
         }
 
         if now >= self.stats_at {
@@ -1004,6 +1266,8 @@ impl Engine {
             mic_dbfs: self.mic_level.take_dbfs(),
             speaker_dbfs: self.speaker_level.take_dbfs(),
             duplex: self.duplex,
+            tfs: self.tfs.is_some(),
+            auto_rate: self.rate_control.is_some(),
             transmitting: self.sending_media,
             receiving: self.last_media_rx.is_some_and(|t| now.duration_since(t) < RECEIVING_HOLD),
             rx_marks: std::mem::take(&mut self.rx_marks),

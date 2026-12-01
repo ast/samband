@@ -5,12 +5,15 @@
 //! callers pass bytes and timestamps in and get bytes out, which keeps the
 //! crate portable and fuzzable.
 
+pub mod base32;
 pub mod error;
 pub mod handshake;
 pub mod media;
 pub mod record;
 pub mod replay;
+pub mod selftest;
 pub mod session;
+pub mod totp;
 pub mod wire;
 
 pub use error::Error;

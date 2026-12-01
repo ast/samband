@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use samband_core::Identity;
-use samband_proto::{DIRECT_PORT, RELAY_PORT};
+use samband_proto::{DIRECT_PORT, RELAY_PORT, base32};
 
 fn home_dir(xdg_var: &str, fallback: &str) -> PathBuf {
     if let Some(home) = std::env::var_os("SAMBAND_HOME") {
@@ -75,6 +75,12 @@ pub struct Settings {
     pub relay_key: String,
     pub profile: String,
     pub duplex: bool,
+    /// Choose the profile automatically, never above `profile`.
+    pub auto_rate: bool,
+    /// Constant-rate transmission.
+    pub tfs: bool,
+    /// Base32 secret; when set, callers must present a call-in code.
+    pub call_in_secret: String,
 }
 
 impl Settings {
@@ -98,6 +104,9 @@ impl Settings {
             relay_key: get("relay_key"),
             profile: map.get("profile").copied().unwrap_or("p3").to_string(),
             duplex: map.get("duplex").copied() != Some("false"),
+            auto_rate: map.get("auto_rate").copied() == Some("true"),
+            tfs: map.get("tfs").copied() == Some("true"),
+            call_in_secret: get("call_in_secret"),
         }
     }
 
@@ -107,8 +116,17 @@ impl Settings {
             private_dir(&dir.to_path_buf())?;
         }
         let text = format!(
-            "peer_key = {}\npsk = {}\ndirect_address = {}\nrelay_address = {}\nrelay_key = {}\nprofile = {}\nduplex = {}\n",
-            self.peer_key, self.psk, self.direct_address, self.relay_address, self.relay_key, self.profile, self.duplex
+            "peer_key = {}\npsk = {}\ndirect_address = {}\nrelay_address = {}\nrelay_key = {}\nprofile = {}\nduplex = {}\nauto_rate = {}\ntfs = {}\ncall_in_secret = {}\n",
+            self.peer_key,
+            self.psk,
+            self.direct_address,
+            self.relay_address,
+            self.relay_key,
+            self.profile,
+            self.duplex,
+            self.auto_rate,
+            self.tfs,
+            self.call_in_secret
         );
         // The pairing secret is in here, so keep the file private.
         let mut file = std::fs::OpenOptions::new()
@@ -131,6 +149,17 @@ impl Settings {
             return Ok(None);
         }
         parse_key(&self.psk).map(Some).ok_or_else(|| "the pairing secret must be 64 hex digits".to_string())
+    }
+
+    /// Call-in secret; `None` when the field is empty.
+    pub fn call_in(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.call_in_secret.trim().is_empty() {
+            return Ok(None);
+        }
+        base32::decode(&self.call_in_secret)
+            .filter(|secret| secret.len() >= 10)
+            .map(Some)
+            .ok_or_else(|| "the call-in secret must be base32, at least 16 characters".to_string())
     }
 
     pub fn relay(&self) -> Result<Option<(SocketAddr, [u8; 32])>, String> {

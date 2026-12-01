@@ -282,9 +282,15 @@ impl Panel {
                 self.note("call accepted");
                 self.link = Link::InCall;
             }
-            Event::Mode { duplex } => {
-                self.note(if *duplex { "peer switched to duplex" } else { "peer switched to simplex" });
+            Event::Mode { duplex, tfs } => {
+                self.note(format!(
+                    "peer set mode: {}, constant rate {}",
+                    if *duplex { "duplex" } else { "push-to-talk" },
+                    if *tfs { "on" } else { "off" }
+                ));
             }
+            Event::Profile(profile) => self.note(format!("rate control: now sending {}", profile.name.to_uppercase())),
+            Event::Refused { reason } => self.note(format!("call attempt refused: {reason}")),
             Event::Roamed { remote } => self.note(format!("peer moved to {remote}")),
             Event::Stats(stats) => self.on_stats(stats),
         }

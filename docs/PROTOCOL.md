@@ -280,7 +280,11 @@ act on a given `seq` only once.
 | 5  | MODE    | `flags (1)`, `tfs_len (2)`, `tfs_interval_ms (2)` | Sender's transmission mode, below. |
 
 MODE flags: bit 0 = duplex (0 means simplex), bit 1 = constant-rate
-transmission. Reasons: 0 = normal, 1 = busy, 2 = declined, 3 = unsupported;
+transmission. A MODE applies to the whole call: the receiver adopts both
+settings for its own sending. The answering side sends MODE together with
+ACCEPT; the caller sends its own MODE afterwards only to change something.
+`tfs_len` and `tfs_interval_ms` describe the sender's own stream and are
+informative. Reasons: 0 = normal, 1 = busy, 2 = declined, 3 = unsupported;
 other values are reserved.
 
 ### 6.4 Simplex and duplex
@@ -291,7 +295,7 @@ the burst with `S` and `E`, and SHOULD NOT start a burst while it is
 receiving one. Either side MAY switch by sending MODE; the receiver adopts
 the same setting and acknowledges.
 
-### 6.5 Constant-rate transmission
+### 6.5 Constant-rate transmission (*Stable*)
 
 With MODE bit 1 set, the sender commits to sending exactly one transport
 packet every `tfs_interval_ms`, each with a plaintext of exactly `tfs_len`
@@ -299,8 +303,13 @@ bytes, whether or not it has media to send. Short plaintexts are completed
 with a final PAD record; a packet with nothing to send contains only PAD.
 Because record kinds are inside the ciphertext, an observer sees a constant
 stream and cannot tell speech from silence or who holds the floor. This
-applies per direction; both sides must enable it to hide the floor in
-simplex.
+holds for both directions, since a MODE sets both.
+
+The fixed length has to leave room for control records beside the media
+record. The reference implementation uses the media record in its length
+form (5 bytes plus the frames) plus 12 bytes; control records that do not fit
+wait for the next packet. The interval is the profile's packet interval. A
+sender that changes profile sends a new MODE with the new values.
 
 ## 7. Media modes (*Stable*)
 
@@ -453,7 +462,7 @@ The relay learns which keys register and which key calls which. It cannot
 read or undetectably alter calls. The reference relay keeps all state in
 memory and logs no keys unless asked to.
 
-## 9. Authenticating contacts (*Draft*)
+## 9. Authenticating contacts (*Draft*, except 9.4)
 
 ### 9.1 Pairing in person
 
@@ -486,13 +495,26 @@ succeeds with probability 2^-n for an n-bit string, per attempt.
 
 ### 9.4 TOTP call-in code
 
-A responder MAY require the TOTP extension in HS_INIT: the current RFC 6238
-code (default parameters: HMAC-SHA-1, 30 s step, 6 digits) for a secret
-shared out of band and typically held on a separate device from the caller's
-client. The responder MUST accept each code at most once, SHOULD accept the
-adjacent time steps, and MUST rate-limit failures per initiator key. The code
-is encrypted to the responder's static key. A stolen client device alone
-then cannot place an authenticated call.
+(*Stable*.) A responder MAY require the TOTP extension in HS_INIT: the current
+RFC 6238 code (HMAC-SHA-1, 30 s step, 6 digits, as authenticator apps and
+tokens use by default) for a secret shared out of band and typically held on
+a separate device from the caller's client. The code is carried as a 32-bit
+integer and is encrypted to the responder's static key. A stolen client
+device alone then cannot place an authenticated call.
+
+The responder:
+
+- SHOULD accept the codes of the current and the two adjacent time steps;
+- MUST NOT accept a code whose time step is not later than that of the last
+  code that led to an established session (section 4.5), so a code is good
+  for one call, while retransmitted HS_INITs of one unanswered attempt, which
+  carry the same code, still work;
+- MUST NOT answer an HS_INIT with a missing, wrong or used code in any way;
+- MUST limit failures (the reference implementation ignores all attempts
+  after 5 failures within 5 minutes).
+
+The caller cannot tell a refused code from an unreachable peer. That is
+deliberate: any answer would help someone guessing.
 
 ## 10. Security considerations
 

@@ -10,9 +10,9 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use samband_core::audio::{AudioSink, AudioSource};
 use samband_core::{
-    CallConfig, Command, EndReason, Event, Identity, PROFILES, Profile, Role, Route, Stats,
+    CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Profile, Rate, Role, Route, Stats,
 };
-use samband_proto::{DIRECT_PORT, RELAY_PORT};
+use samband_proto::{DIRECT_PORT, RELAY_PORT, base32, totp};
 use samband_proto::handshake::NO_PSK;
 use tokio::sync::mpsc;
 
@@ -33,6 +33,12 @@ enum Cmd {
     Profiles,
     /// Show the default microphone and speaker.
     Devices,
+    /// Run the start-up self-test (crypto known answers, codec round trips).
+    Selftest,
+    /// Create a call-in secret and print it with its authenticator URI.
+    TotpNew,
+    /// Print the current call-in code for a secret (base32).
+    TotpCode { secret: String },
     /// Call a peer, directly at a known address or through a relay.
     Call {
         /// Address of the peer, host:port, for a direct call.
@@ -71,6 +77,20 @@ struct CallOpts {
     /// Bitrate profile for what we send (see `profiles`).
     #[arg(long, default_value = "p3")]
     profile: String,
+    /// Choose the profile automatically from the peer's loss reports,
+    /// never above --profile.
+    #[arg(long)]
+    auto: bool,
+    /// Constant-rate transmission: fixed-size packets at a fixed interval,
+    /// also in silence, so an observer cannot see who talks when.
+    #[arg(long)]
+    tfs: bool,
+    /// Calling: the current call-in code from your authenticator.
+    #[arg(long)]
+    totp_code: Option<u32>,
+    /// Listening: require a valid call-in code for this secret (base32).
+    #[arg(long)]
+    totp_secret: Option<String>,
     /// WAV file to send (16-bit PCM; 8, 16, 24 or 48 kHz). The call ends when it does.
     #[arg(long = "in")]
     input: Option<PathBuf>,
@@ -128,6 +148,30 @@ fn run(cli: Cli) -> Result<(), String> {
             let (input, output) = samband_platform::audio::default_devices();
             println!("microphone: {}", input.as_deref().unwrap_or("none"));
             println!("speaker:    {}", output.as_deref().unwrap_or("none"));
+            Ok(())
+        }
+        Cmd::Selftest => {
+            let lines = samband_core::selftest();
+            for line in &lines {
+                println!("{}  {}", if line.passed { "PASS" } else { "FAIL" }, line.name);
+            }
+            if lines.iter().all(|l| l.passed) { Ok(()) } else { Err("self-test failed".into()) }
+        }
+        Cmd::TotpNew => {
+            // 20 random bytes, the size authenticators expect for SHA-1.
+            let random = Identity::generate().map_err(|e| e.to_string())?;
+            let secret = &random.secret()[..20];
+            println!("secret: {}", base32::encode(secret));
+            println!("enrol:  {}", totp::enrolment_uri(secret, "call-in"));
+            Ok(())
+        }
+        Cmd::TotpCode { secret } => {
+            let secret = base32::decode(&secret).ok_or("the secret must be base32")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            println!("{:06}", totp::code(&secret, totp::step(now), totp::DIGITS));
             Ok(())
         }
         Cmd::Call { remote, opts } => call(Role::Caller, remote, opts),
@@ -194,7 +238,15 @@ fn call(role: Role, remote: Option<SocketAddr>, opts: CallOpts) -> Result<(), St
         role,
         route,
         bind,
-        profile,
+        rate: if opts.auto { Rate::Auto { cap: profile } } else { Rate::Fixed(profile) },
+        tfs: opts.tfs,
+        totp_code: opts.totp_code,
+        call_in: opts
+            .totp_secret
+            .as_deref()
+            .map(|s| base32::decode(s).filter(|b| !b.is_empty()).ok_or("--totp-secret must be base32"))
+            .transpose()?
+            .map(CallIn::new),
         playout_delay_ms: opts.playout_delay,
         drop_percent: opts.drop,
         auto_accept: true,
@@ -271,7 +323,13 @@ fn print_event(event: &Event) {
         }
         Event::Incoming => eprintln!("incoming call"),
         Event::Accepted => eprintln!("call accepted"),
-        Event::Mode { duplex } => eprintln!("peer switched to {}", if *duplex { "duplex" } else { "simplex" }),
+        Event::Mode { duplex, tfs } => eprintln!(
+            "peer set mode: {}, constant rate {}",
+            if *duplex { "duplex" } else { "simplex" },
+            if *tfs { "on" } else { "off" }
+        ),
+        Event::Profile(profile) => eprintln!("rate control: now sending {}", profile.name),
+        Event::Refused { reason } => eprintln!("call attempt refused: {reason}"),
         Event::Roamed { remote } => eprintln!("peer moved to {remote}"),
         Event::Stats(stats) => print_stats(stats),
     }

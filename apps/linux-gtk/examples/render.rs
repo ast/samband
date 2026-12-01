@@ -81,6 +81,8 @@ fn main() {
                     mic_dbfs: Some(-30.0 + 22.0 * (t * 2.1).sin().abs()),
                     speaker_dbfs: Some(-34.0 + 20.0 * (t * 1.3).cos().abs()),
                     duplex: false,
+                    tfs: false,
+                    auto_rate: false,
                     transmitting: true,
                     receiving: !lossy,
                     rx_marks: marks,

@@ -6,15 +6,17 @@ mod settings;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use samband_core::{CallConfig, Command, EndReason, Event, Identity, PROFILES, Profile, Role, Route};
+use samband_core::{
+    CallConfig, CallIn, Command, EndReason, Event, Identity, PROFILES, Profile, Rate, Role, Route,
+};
 use samband_gtk::draw;
 use samband_panel::{Link, METER_FLOOR_DB, Panel, Series, Severity, fingerprint};
-use samband_proto::DIRECT_PORT;
+use samband_proto::{DIRECT_PORT, base32};
 use samband_proto::handshake::NO_PSK;
 use settings::Settings;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -108,6 +110,12 @@ struct App {
     next: Next,
     standby_at: Option<Instant>,
     started: Instant,
+    /// Checks callers' codes; kept across calls so a code works only once.
+    call_in: Option<Arc<CallIn>>,
+    /// The code typed for the call being placed.
+    call_in_code: Option<u32>,
+    /// Why this station must not make calls (failed self-test or key).
+    blocked: Option<String>,
 }
 
 impl App {
@@ -115,7 +123,19 @@ impl App {
         Profile::by_name(&self.settings.profile).unwrap_or(&PROFILES[3])
     }
 
+    fn rate(&self) -> Rate {
+        if self.settings.auto_rate { Rate::Auto { cap: self.profile() } } else { Rate::Fixed(self.profile()) }
+    }
+
+    /// Rebuild the call-in checker after the secret changed.
+    fn renew_call_in(&mut self) {
+        self.call_in = self.settings.call_in().ok().flatten().map(CallIn::new);
+    }
+
     fn config(&self, role: Role) -> Result<CallConfig, String> {
+        if let Some(reason) = &self.blocked {
+            return Err(reason.clone());
+        }
         let identity = self.identity.clone().ok_or("no identity key")?;
         let peer = self.settings.peer()?;
         let psk = self.settings.pairing_secret()?;
@@ -141,7 +161,10 @@ impl App {
             role,
             route,
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
-            profile: self.profile(),
+            rate: self.rate(),
+            tfs: self.settings.tfs,
+            totp_code: self.call_in_code.filter(|_| role == Role::Caller),
+            call_in: self.call_in.clone().filter(|_| role == Role::Listener),
             playout_delay_ms: 120,
             drop_percent: 0,
             auto_accept: false,
@@ -158,7 +181,7 @@ impl App {
                 self.panel.begin(role, cfg.route, cfg.peer, cfg.psk != NO_PSK);
                 self.engine = Some(spawn_engine(cfg));
             }
-            Err(e) if self.settings.peer_key.trim().is_empty() => {
+            Err(e) if self.blocked.is_none() && self.settings.peer_key.trim().is_empty() => {
                 // Nothing configured yet is not a fault.
                 let _ = e;
                 self.panel = Panel::new(STATS_INTERVAL);
@@ -187,15 +210,15 @@ impl App {
     }
 
     /// Take in what the engine reported since the last tick.
-    fn pump(&mut self) -> Option<bool> {
+    fn pump(&mut self) -> Option<(bool, bool)> {
         let mut mode_change = None;
         let mut ended = None;
         if let Some(engine) = &self.engine {
             while let Ok(message) = engine.messages.try_recv() {
                 match message {
                     Message::Event(event) => {
-                        if let Event::Mode { duplex } = event {
-                            mode_change = Some(duplex);
+                        if let Event::Mode { duplex, tfs } = event {
+                            mode_change = Some((duplex, tfs));
                         }
                         self.panel.apply(&event);
                     }
@@ -332,7 +355,13 @@ impl Ui {
             let t = s.elapsed.as_secs();
             format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
         }));
-        self.mode.set_text(stats.map_or("", |s| if s.duplex { "Duplex" } else { "Push-to-talk" }));
+        self.mode.set_text(&stats.map_or(String::new(), |s| {
+            format!(
+                "{}{}",
+                if s.duplex { "Duplex" } else { "Push-to-talk" },
+                if s.tfs { " · constant rate" } else { "" }
+            )
+        }));
         self.sending.set_opacity(if stats.is_some_and(|s| s.transmitting) { 1.0 } else { 0.25 });
         self.receiving.set_opacity(if stats.is_some_and(|s| s.receiving) { 1.0 } else { 0.25 });
 
@@ -358,7 +387,9 @@ impl Ui {
             figure(&panel.rx_kbps, 2, "kbit/s"),
             figure(&panel.loss, 0, "%"),
             figure(&panel.peer_loss, 0, "%"),
-            stats.map_or("–".to_string(), |s| s.profile.to_uppercase()),
+            stats.map_or("–".to_string(), |s| {
+                format!("{}{}", s.profile.to_uppercase(), if s.auto_rate { " auto" } else { "" })
+            }),
             stats.and_then(|s| s.rtt_ms).map_or("–".to_string(), |v| format!("{v:.0} ms")),
             figure(&panel.jitter_ms, 0, "ms"),
             figure(&panel.buffer_ms, 0, "ms"),
@@ -433,6 +464,14 @@ fn build_ui(application: &gtk::Application) {
         }
     };
     let own_key = identity.as_ref().map_or("unavailable".to_string(), |i| hex::encode(i.public()));
+    // Built-in test: no calls unless every primitive and codec checks out.
+    let selftest = samband_core::selftest();
+    let failed: Vec<&str> = selftest.iter().filter(|l| !l.passed).map(|l| l.name.as_str()).collect();
+    let blocked = (!failed.is_empty()).then(|| format!("self-test failed: {}", failed.join(", ")));
+    let selftest_note = match &blocked {
+        None => "self-test OK",
+        Some(_) => "SELF-TEST FAILED",
+    };
     let app = Rc::new(RefCell::new(App {
         identity,
         settings: settings.clone(),
@@ -441,7 +480,11 @@ fn build_ui(application: &gtk::Application) {
         next: Next::Standby,
         standby_at: None,
         started: Instant::now(),
+        call_in: None,
+        call_in_code: None,
+        blocked,
     }));
+    app.borrow_mut().renew_call_in();
 
     // ---- Status ------------------------------------------------------------
     let state = label("", &["title-1"]);
@@ -454,7 +497,12 @@ fn build_ui(application: &gtk::Application) {
     facts.set_valign(gtk::Align::Center);
     let peer = label("", &["monospace"]);
     let route = label("", &[]);
-    let cipher = label(SUITE, &[]);
+    let cipher = label(&format!("{SUITE}   ({selftest_note})"), &[]);
+    cipher.set_tooltip_text(Some(&format!(
+        "Start-up self-test: {} of {} checks passed (cryptographic known answers and a round trip through every codec profile)",
+        selftest.iter().filter(|l| l.passed).count(),
+        selftest.len()
+    )));
     for (row, (name, value)) in [("Contact", &peer), ("Route", &route), ("Cipher", &cipher)].into_iter().enumerate() {
         value.set_ellipsize(gtk::pango::EllipsizeMode::End);
         value.set_selectable(true);
@@ -611,12 +659,31 @@ fn build_ui(application: &gtk::Application) {
     let profile = gtk::DropDown::from_strings(&profile_names.iter().map(String::as_str).collect::<Vec<_>>());
     profile.set_tooltip_text(Some("Bitrate profile for what this station sends"));
     profile.set_selected(PROFILES.iter().position(|p| p.name == settings.profile).unwrap_or(3) as u32);
+    let auto_rate = gtk::ToggleButton::with_label("Auto");
+    auto_rate.set_tooltip_text(Some(
+        "Choose the profile from the peer's loss reports, never above the selected one",
+    ));
+    auto_rate.set_active(settings.auto_rate);
+    let tfs = gtk::ToggleButton::with_label("Constant Rate");
+    tfs.set_tooltip_text(Some(
+        "Send fixed-size packets at a fixed interval, also in silence, so an observer cannot see who talks when. Costs bandwidth.",
+    ));
+    tfs.set_active(settings.tfs);
+    let code = gtk::Entry::new();
+    code.set_placeholder_text(Some("Call-in code"));
+    code.set_max_width_chars(12);
+    code.set_width_chars(12);
+    code.set_input_purpose(gtk::InputPurpose::Digits);
+    code.set_tooltip_text(Some("The current code from your authenticator, if the contact requires one"));
     let controls = gtk::ActionBar::new();
+    controls.pack_start(&code);
     controls.pack_start(&call);
     controls.pack_start(&answer);
     controls.pack_start(&hangup);
     controls.pack_start(&talk);
     controls.pack_end(&profile);
+    controls.pack_end(&auto_rate);
+    controls.pack_end(&tfs);
     controls.pack_end(&duplex);
 
     // ---- Setup form --------------------------------------------------------
@@ -642,16 +709,25 @@ fn build_ui(application: &gtk::Application) {
     let direct = entry(&settings.direct_address, "Optional; host or host:port (default port 7927) to call directly");
     let relay_address = entry(&settings.relay_address, "Optional; host or host:port (default port 7919)");
     let relay_key = entry(&settings.relay_key, "The relay's public key, 64 hex digits");
+    let call_in_secret = entry(
+        &settings.call_in_secret,
+        "Optional; when set, callers must give the current code for this secret (base32)",
+    );
+    let generate_call_in = gtk::Button::with_label("Generate");
+    generate_call_in.set_tooltip_text(Some(
+        "Create a secret. Enter it in the caller's authenticator app or token as a time-based (TOTP) key.",
+    ));
     let apply = gtk::Button::with_label("Apply");
     apply.add_css_class("suggested-action");
     let error = label("", &["error"]);
-    let rows: [(&str, &gtk::Widget, Option<&gtk::Widget>); 6] = [
+    let rows: [(&str, &gtk::Widget, Option<&gtk::Widget>); 7] = [
         ("This station's key", own.upcast_ref(), None),
         ("Contact key", peer_key.upcast_ref(), None),
         ("Pairing secret", psk.upcast_ref(), Some(generate.upcast_ref())),
         ("Direct address", direct.upcast_ref(), None),
         ("Relay address", relay_address.upcast_ref(), None),
         ("Relay key", relay_key.upcast_ref(), None),
+        ("Call-in secret", call_in_secret.upcast_ref(), Some(generate_call_in.upcast_ref())),
     ];
     for (row, (name, widget, extra)) in rows.into_iter().enumerate() {
         form.attach(&label(name, &["dim-label"]), 0, row as i32, 1, 1);
@@ -660,8 +736,8 @@ fn build_ui(application: &gtk::Application) {
             form.attach(extra, 2, row as i32, 1, 1);
         }
     }
-    form.attach(&error, 1, 6, 1, 1);
-    form.attach(&apply, 2, 6, 1, 1);
+    form.attach(&error, 1, 7, 1, 1);
+    form.attach(&apply, 2, 7, 1, 1);
     let revealer = gtk::Revealer::new();
     revealer.set_child(Some(&form));
     revealer.set_reveal_child(settings.peer_key.trim().is_empty());
@@ -714,8 +790,14 @@ fn build_ui(application: &gtk::Application) {
 
     // ---- Behaviour ---------------------------------------------------------
     {
-        let app = app.clone();
-        call.connect_clicked(move |_| app.borrow_mut().stop_then(Next::Call));
+        let (app, code) = (app.clone(), code.clone());
+        call.connect_clicked(move |_| {
+            let mut app = app.borrow_mut();
+            app.call_in_code = code.text().trim().parse().ok();
+            // A code is good for one call; do not offer it again.
+            code.set_text("");
+            app.stop_then(Next::Call);
+        });
     }
     {
         let app = app.clone();
@@ -780,7 +862,34 @@ fn build_ui(application: &gtk::Application) {
             let mut app = app.borrow_mut();
             app.settings.profile = chosen.name.to_string();
             let _ = app.settings.save();
-            app.send(Command::Profile(chosen));
+            app.send(Command::Rate(app.rate()));
+        });
+    }
+    {
+        let app = app.clone();
+        auto_rate.connect_toggled(move |toggle| {
+            let mut app = app.borrow_mut();
+            app.settings.auto_rate = toggle.is_active();
+            let _ = app.settings.save();
+            app.send(Command::Rate(app.rate()));
+        });
+    }
+    {
+        let app = app.clone();
+        tfs.connect_toggled(move |toggle| {
+            let mut app = app.borrow_mut();
+            app.settings.tfs = toggle.is_active();
+            let _ = app.settings.save();
+            app.send(Command::Tfs(toggle.is_active()));
+        });
+    }
+    {
+        let call_in_secret = call_in_secret.clone();
+        generate_call_in.connect_clicked(move |_| {
+            // 20 random bytes, the size authenticators expect.
+            if let Ok(random) = Identity::generate() {
+                call_in_secret.set_text(&base32::encode(&random.secret()[..20]));
+            }
         });
     }
     {
@@ -806,6 +915,7 @@ fn build_ui(application: &gtk::Application) {
                 direct_address: direct.text().trim().to_string(),
                 relay_address: relay_address.text().trim().to_string(),
                 relay_key: relay_key.text().trim().to_string(),
+                call_in_secret: call_in_secret.text().trim().to_string(),
                 ..app.settings.clone()
             };
             let checked = candidate
@@ -813,16 +923,26 @@ fn build_ui(application: &gtk::Application) {
                 .and_then(|_| candidate.pairing_secret())
                 .and_then(|_| candidate.relay())
                 .and_then(|_| candidate.direct())
+                .and_then(|_| candidate.call_in())
                 .and_then(|_| candidate.save());
             match checked {
                 Err(e) => error.set_text(&e),
                 Ok(()) if app.panel.link.is_secure() => {
                     error.set_text("Saved; takes effect after the current call.");
+                    let new_secret = candidate.call_in_secret != app.settings.call_in_secret;
                     app.settings = candidate;
+                    if new_secret {
+                        app.renew_call_in();
+                    }
                 }
                 Ok(()) => {
                     error.set_text("");
+                    // Keep the used-code memory unless the secret changed.
+                    let new_secret = candidate.call_in_secret != app.settings.call_in_secret;
                     app.settings = candidate;
+                    if new_secret {
+                        app.renew_call_in();
+                    }
                     app.stop_then(Next::Restart);
                     setup_toggle.set_active(false);
                 }
@@ -834,9 +954,10 @@ fn build_ui(application: &gtk::Application) {
         let app = app.clone();
         glib::timeout_add_local(UI_TICK, move || {
             let mode_change = app.borrow_mut().pump();
-            if let Some(peer_duplex) = mode_change {
-                // Updates the setting through the toggle's own handler.
+            if let Some((peer_duplex, peer_tfs)) = mode_change {
+                // Updates the settings through the toggles' own handlers.
                 duplex.set_active(peer_duplex);
+                tfs.set_active(peer_tfs);
             }
             ui.refresh(&app.borrow());
             glib::ControlFlow::Continue

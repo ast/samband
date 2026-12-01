@@ -41,7 +41,7 @@ pub(crate) fn diagnose(panel: &Panel, prev: Option<&Stats>) -> Diagnosis {
             return say(
                 Warning,
                 format!(
-                    "No answer to {} handshakes. Wrong address or key, peer offline, or the path drops UDP.",
+                    "No answer to {} handshakes. Wrong address, key or call-in code, peer offline, or the path drops UDP.",
                     attempt - 1
                 ),
             );
@@ -59,7 +59,7 @@ pub(crate) fn diagnose(panel: &Panel, prev: Option<&Stats>) -> Diagnosis {
                 EndReason::Timeout => say(Fault, "Call lost: nothing authentic received for 15 s."),
                 EndReason::NoAnswer => say(
                     Fault,
-                    "No answer. Wrong address or key, peer or relay offline, or the path drops UDP.",
+                    "No answer. Wrong address, key or call-in code, peer or relay offline, or the path drops UDP.",
                 ),
                 EndReason::Unavailable => say(Fault, "The peer is not registered at the relay."),
             };
@@ -147,6 +147,8 @@ mod tests {
             mic_dbfs: Some(-12.0),
             speaker_dbfs: Some(-15.0),
             duplex: true,
+            tfs: false,
+            auto_rate: false,
             transmitting: true,
             receiving: true,
             rx_marks: vec![PacketMark::Received; 3],

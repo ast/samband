@@ -47,6 +47,10 @@ pub struct Stats {
     pub speaker_dbfs: Option<f32>,
     /// Full duplex (both sides talk) or simplex (push-to-talk).
     pub duplex: bool,
+    /// Constant-rate transmission is on.
+    pub tfs: bool,
+    /// The profile is chosen automatically from the peer's reports.
+    pub auto_rate: bool,
     /// We are sending audio right now.
     pub transmitting: bool,
     /// The peer's audio arrived within the last moments.

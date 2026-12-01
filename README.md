@@ -14,11 +14,14 @@ Working: the protocol core, six bitrate profiles, direct calls, calls through
 a relay, the relay server, a command-line client with WAV or live audio, and
 the GTK4 instrument panel with push-to-talk and duplex.
 
-Not yet built: pairing (QR, short code), SAS, TOTP call-in codes,
-constant-rate mode, automatic bitrate adaptation, the YubiKey ignition key,
-zeroize, start-up self-test, multi-relay failover and the direct path upgrade
-for relayed calls. Keys are kept in plain files, and the panel holds one
-contact.
+Also working: automatic bitrate adaptation from the peer's loss reports,
+constant-rate transmission (fixed-size packets at a fixed interval, so an
+observer cannot see who talks when), TOTP call-in codes, and a start-up
+self-test of the cryptography and codecs.
+
+Not yet built: pairing (QR, short code), SAS, the YubiKey ignition key,
+zeroize, multi-relay failover and the direct path upgrade for relayed calls.
+Keys are kept in plain files, and the panel holds one contact.
 
 ## Build
 
@@ -60,7 +63,15 @@ samband call --key field.key --peer <home key> --relay relay.example.org \
 ```
 
 `--in file.wav` and `--out file.wav` replace microphone and speaker,
-`--psk` adds a pairing secret, `--drop N` simulates packet loss. Each side
+`--psk` adds a pairing secret, `--auto` picks the profile automatically (with
+`--profile` as the ceiling), `--tfs` turns on constant-rate transmission and
+`--drop N` simulates packet loss.
+
+Call-in codes: `samband totp-new` prints a secret and an `otpauth://` URI to
+enrol in an authenticator app or token. The home side listens with
+`--totp-secret <secret>`; the caller adds `--totp-code <current code>`. Each
+code is good for one call, and a missing or wrong code gets no answer at all.
+`samband selftest` runs the built-in test. Each side
 prints one status line per second: wire bitrates, loss, jitter, round-trip
 time, playout buffer, concealment, authentication failures, what the peer
 reports about our stream, and audio levels. Use a headset: there is no echo
