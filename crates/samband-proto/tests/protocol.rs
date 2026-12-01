@@ -31,7 +31,7 @@ fn resp_hello() -> RespHello {
 fn pair() -> (Session, Session) {
     let alice = Identity::generate().unwrap();
     let bob = Identity::generate().unwrap();
-    let (init, p1) =
+    let (mut init, p1) =
         Initiator::start(Flavor::Peer, &alice, bob.public(), Some(&PSK), &init_hello()).unwrap();
     let (resp, hello) = Responder::read(Flavor::Peer, &bob, &p1).unwrap();
     assert_eq!(hello, init_hello());
@@ -138,11 +138,15 @@ fn wrong_keys_fail() {
     assert!(matches!(Responder::read(Flavor::Peer, &bob, &p1), Err(Error::Handshake(_))));
 
     // PSK mismatch is detected by the initiator on HS_RESP.
-    let (init, p1) =
+    let (mut init, p1) =
         Initiator::start(Flavor::Peer, &alice, bob.public(), Some(&PSK), &init_hello()).unwrap();
     let (resp, _) = Responder::read(Flavor::Peer, &bob, &p1).unwrap();
     let (_, p2) = resp.respond(Some(&NO_PSK), &resp_hello()).unwrap();
     assert!(matches!(init.finish(&p2), Err(Error::Handshake(_))));
+    // ... and does not spoil the handshake: the genuine answer still works.
+    let (resp, _) = Responder::read(Flavor::Peer, &bob, &p1).unwrap();
+    let (_, good) = resp.respond(Some(&PSK), &resp_hello()).unwrap();
+    init.finish(&good).unwrap();
 
     // Peer and relay flavors do not interoperate (different prologue).
     let (_, p1) = Initiator::start(Flavor::Relay, &alice, bob.public(), None, &init_hello()).unwrap();
@@ -164,7 +168,7 @@ fn relay_flavor_and_psk_rules() {
         Err(Error::Psk)
     ));
 
-    let (init, p1) = Initiator::start(Flavor::Relay, &client, relay.public(), None, &hello).unwrap();
+    let (mut init, p1) = Initiator::start(Flavor::Relay, &client, relay.public(), None, &hello).unwrap();
     let (resp, _) = Responder::read(Flavor::Relay, &relay, &p1).unwrap();
     let (mut r, p2) = resp.respond(None, &RespHello { channel: 9, ..Default::default() }).unwrap();
     let (mut c, _) = init.finish(&p2).unwrap();
@@ -196,7 +200,7 @@ fn handshake_sizes_match_the_spec() {
     let alice = Identity::generate().unwrap();
     let bob = Identity::generate().unwrap();
     let bare_init = InitHello { channel: 1, timestamp_ms: 2, ext: Extensions::default() };
-    let (init, p1) =
+    let (mut init, p1) =
         Initiator::start(Flavor::Peer, &alice, bob.public(), Some(&PSK), &bare_init).unwrap();
     // header 3 + e 32 + encrypted s 48 + payload 11 + tag 16
     assert_eq!(p1.len(), 110);
@@ -219,7 +223,7 @@ fn test_vectors() {
     let alice = Identity::from_secret(i_static);
     let bob = Identity::from_secret(r_static);
 
-    let (init, hs_init) = Initiator::start_deterministic(
+    let (mut init, hs_init) = Initiator::start_deterministic(
         Flavor::Peer,
         &alice,
         bob.public(),

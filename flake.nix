@@ -18,7 +18,7 @@
             # Link simulation and inspection (tc netem, captures)
             iproute2 tcpdump
             # Audio file tooling for CLI tests
-            sox
+            sox espeak-ng
           ];
           buildInputs = with pkgs; [
             # UI

@@ -213,7 +213,7 @@ fn read_handshake_packet(kind: u8, hs: &mut HandshakeState, packet: &[u8]) -> Re
     Ok(payload)
 }
 
-fn finish(mut hs: HandshakeState, local_channel: u16, remote_channel: u16) -> Session {
+fn finish(hs: &mut HandshakeState, local_channel: u16, remote_channel: u16) -> Session {
     let (i2r, r2i) = hs.dangerously_get_raw_split();
     let mut hash = [0u8; 32];
     hash.copy_from_slice(hs.get_handshake_hash());
@@ -283,10 +283,17 @@ impl Initiator {
         Ok((Initiator { hs, local_channel: hello.channel }, packet))
     }
 
-    /// Process HS_RESP and complete the session.
-    pub fn finish(mut self, packet: &[u8]) -> Result<(Session, RespHello)> {
+    /// Channel ID the HS_RESP for this handshake will carry.
+    pub fn local_channel(&self) -> u16 {
+        self.local_channel
+    }
+
+    /// Process HS_RESP and complete the session. A packet that fails to
+    /// authenticate leaves the handshake intact, so a forged or corrupted
+    /// HS_RESP cannot abort it; keep waiting for the genuine one.
+    pub fn finish(&mut self, packet: &[u8]) -> Result<(Session, RespHello)> {
         let hello = RespHello::decode(&read_handshake_packet(TYPE_HS_RESP, &mut self.hs, packet)?)?;
-        Ok((finish(self.hs, self.local_channel, hello.channel), hello))
+        Ok((finish(&mut self.hs, self.local_channel, hello.channel), hello))
     }
 }
 
@@ -357,6 +364,6 @@ impl Responder {
         }
         let packet =
             handshake_packet(TYPE_HS_RESP, self.remote_channel, &mut self.hs, &hello.encode()?)?;
-        Ok((finish(self.hs, hello.channel, self.remote_channel), packet))
+        Ok((finish(&mut self.hs, hello.channel, self.remote_channel), packet))
     }
 }

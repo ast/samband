@@ -1,0 +1,691 @@
+//! One direct call between two clients over UDP.
+
+use std::io;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use samband_media::codec::Decoder;
+use samband_media::{CHUNK, Packetizer, Playout, Profile};
+use samband_proto::record::{self, Call, CallOp, Record, Report};
+use samband_proto::{Extensions, Flavor, Identity, InitHello, Initiator, RespHello, Responder, Session, wire};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+
+use crate::audio::{AudioSink, AudioSource, SourceRead};
+use crate::stats::{LevelMeter, LossWindow, Stats};
+
+const TICK: Duration = Duration::from_millis(20);
+/// Links with multi-second round trips are a design target, so retries are slow.
+const HANDSHAKE_RTO: Duration = Duration::from_secs(2);
+const HANDSHAKE_RTO_MAX: Duration = Duration::from_secs(8);
+const HANDSHAKE_ATTEMPTS: u32 = 8;
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const REPORT_INTERVAL: Duration = Duration::from_secs(2);
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const HANGUP_WAIT: Duration = Duration::from_secs(4);
+const IPV4_UDP_HEADERS: usize = 28;
+const IPV6_UDP_HEADERS: usize = 48;
+
+const REASON_NORMAL: u8 = 0;
+
+pub enum Role {
+    /// Start a call to this address.
+    Caller { remote: SocketAddr },
+    /// Wait for the peer to call.
+    Listener,
+}
+
+pub struct CallConfig {
+    pub identity: Identity,
+    /// The contact's static public key. Nobody else is answered.
+    pub peer: [u8; 32],
+    /// Pairing secret, or `samband_proto::handshake::NO_PSK`.
+    pub psk: [u8; 32],
+    pub role: Role,
+    pub bind: SocketAddr,
+    pub profile: &'static Profile,
+    /// Playout buffer start delay.
+    pub playout_delay_ms: u32,
+    /// Testing aid: drop this percentage of outgoing packets.
+    pub drop_percent: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Hangup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    LocalHangup,
+    RemoteHangup,
+    /// Nothing authentic received from the peer for too long.
+    Timeout,
+    /// The peer never answered the handshake.
+    NoAnswer,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// The socket is bound to this address.
+    Listening(SocketAddr),
+    /// A handshake packet was sent (attempt counts from 1).
+    HandshakeSent { attempt: u32 },
+    /// Keys are agreed and the peer is proven present.
+    Secure { remote: SocketAddr, handshake_hash: [u8; 32] },
+    /// The call was accepted; audio flows.
+    Accepted,
+    /// The peer's address changed mid-call.
+    Roamed { remote: SocketAddr },
+    Stats(Stats),
+}
+
+enum Phase {
+    /// Listener with no session yet.
+    Waiting,
+    /// Caller waiting for HS_RESP.
+    Calling { handshake: Box<Initiator>, attempt: u32, rto: Duration, retry_at: Instant },
+    Active,
+}
+
+struct PendingCall {
+    seq: u8,
+    op: CallOp,
+    sent_at: Option<Instant>,
+}
+
+struct Engine {
+    cfg: CallConfig,
+    socket: UdpSocket,
+    events: mpsc::UnboundedSender<Event>,
+    source: Option<Box<dyn AudioSource>>,
+    sink: Option<Box<dyn AudioSink>>,
+
+    phase: Phase,
+    session: Option<Session>,
+    remote: Option<SocketAddr>,
+    /// Highest HS_INIT timestamp accepted from the peer (replay defence).
+    last_init_timestamp: u64,
+    /// The peer has proven it holds the session keys.
+    confirmed: bool,
+    /// The call is accepted and audio flows.
+    accepted: bool,
+    secure_since: Option<Instant>,
+    last_rx: Instant,
+    /// Set once we are hanging up: when to give up waiting for the ACK.
+    hangup_deadline: Option<Instant>,
+
+    packetizer: Packetizer,
+    playout: Playout,
+    /// The source produced audio on the last tick, so a media packet is coming.
+    sending_media: bool,
+    source_done: bool,
+
+    // Control plane.
+    next_seq: u8,
+    pending_calls: Vec<PendingCall>,
+    seen_seq: [bool; 256],
+    acks: Vec<u8>,
+    pongs: Vec<(u16, Instant)>,
+    ping_at: Instant,
+    ping_sent: Option<(u16, Instant)>,
+    next_ping_id: u16,
+    report_at: Instant,
+    rtt_ms: Option<f32>,
+    remote_report: Option<Report>,
+
+    // Measurements.
+    stats_at: Instant,
+    tx_bytes: usize,
+    rx_bytes: usize,
+    tx_packets: u64,
+    rx_packets: u64,
+    auth_failures: u64,
+    replays: u64,
+    report_loss: LossWindow,
+    stats_loss: LossWindow,
+    jitter_ms: f32,
+    /// Arrival time and media timestamp of the previous media record.
+    last_media: Option<(Instant, u16)>,
+    mic_level: LevelMeter,
+    speaker_level: LevelMeter,
+
+    rng: u64,
+}
+
+/// Run one call to completion.
+///
+/// `source` and `sink` may be absent (listen-only or send-only). Events are
+/// best effort: a closed receiver does not stop the call.
+pub async fn run(
+    cfg: CallConfig,
+    source: Option<Box<dyn AudioSource>>,
+    sink: Option<Box<dyn AudioSink>>,
+    events: mpsc::UnboundedSender<Event>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+) -> io::Result<EndReason> {
+    let socket = UdpSocket::bind(cfg.bind).await?;
+    let _ = events.send(Event::Listening(socket.local_addr()?));
+    let now = Instant::now();
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+    let media_err = |e: samband_media::Error| io::Error::other(e);
+
+    let mut engine = Engine {
+        packetizer: Packetizer::new(cfg.profile).map_err(media_err)?,
+        playout: Playout::new(cfg.playout_delay_ms),
+        cfg,
+        socket,
+        events,
+        source,
+        sink,
+        phase: Phase::Waiting,
+        session: None,
+        remote: None,
+        last_init_timestamp: 0,
+        confirmed: false,
+        accepted: false,
+        secure_since: None,
+        last_rx: now,
+        hangup_deadline: None,
+        sending_media: false,
+        source_done: false,
+        next_seq: 0,
+        pending_calls: Vec::new(),
+        seen_seq: [false; 256],
+        acks: Vec::new(),
+        pongs: Vec::new(),
+        ping_at: now,
+        ping_sent: None,
+        next_ping_id: 0,
+        report_at: now + REPORT_INTERVAL,
+        rtt_ms: None,
+        remote_report: None,
+        stats_at: now + STATS_INTERVAL,
+        tx_bytes: 0,
+        rx_bytes: 0,
+        tx_packets: 0,
+        rx_packets: 0,
+        auth_failures: 0,
+        replays: 0,
+        report_loss: LossWindow::default(),
+        stats_loss: LossWindow::default(),
+        jitter_ms: 0.0,
+        last_media: None,
+        mic_level: LevelMeter::default(),
+        speaker_level: LevelMeter::default(),
+        rng: seed,
+    };
+
+    if let Role::Caller { remote } = engine.cfg.role {
+        engine.remote = Some(remote);
+        engine.start_handshake(1, HANDSHAKE_RTO).await?;
+    }
+
+    let mut tick = tokio::time::interval(TICK);
+    // Audio must keep its long-term rate even if the task is scheduled late.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Burst);
+    let mut buf = vec![0u8; 2048];
+    let mut commands_open = true;
+
+    loop {
+        let ended = tokio::select! {
+            _ = tick.tick() => engine.on_tick().await?,
+            received = engine.socket.recv_from(&mut buf) => match received {
+                Ok((n, from)) => engine.on_packet(&buf[..n], from).await?,
+                // ICMP errors surface here on some systems; they say nothing
+                // authentic about the peer, so the idle timeout decides.
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) => None,
+                Err(e) => return Err(e),
+            },
+            command = commands.recv(), if commands_open => match command {
+                Some(Command::Hangup) => engine.begin_hangup(),
+                None => { commands_open = false; None }
+            },
+        };
+        if let Some(reason) = ended {
+            return Ok(reason);
+        }
+    }
+}
+
+impl Engine {
+    fn random(&mut self) -> u64 {
+        // xorshift64; only used for channel IDs and simulated loss.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    fn channel_id(&mut self) -> u16 {
+        loop {
+            let id = self.random() as u16;
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn proto_err(e: samband_proto::Error) -> io::Error {
+        io::Error::other(e)
+    }
+
+    async fn send_raw(&mut self, packet: &[u8]) -> io::Result<()> {
+        let Some(remote) = self.remote else { return Ok(()) };
+        self.tx_packets += 1;
+        self.tx_bytes += packet.len() + ip_overhead(&remote);
+        if self.cfg.drop_percent > 0 && self.random() % 100 < u64::from(self.cfg.drop_percent) {
+            return Ok(());
+        }
+        match self.socket.send_to(packet, remote).await {
+            // A full queue or a vanished route is packet loss, not a fatal error.
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    async fn send_records(&mut self, records: &[Record]) -> io::Result<()> {
+        let plaintext = record::encode(records).map_err(Self::proto_err)?;
+        let Some(session) = &mut self.session else { return Ok(()) };
+        let packet = session.seal(&plaintext).map_err(Self::proto_err)?;
+        self.send_raw(&packet).await
+    }
+
+    // ---- Handshake -------------------------------------------------------
+
+    async fn start_handshake(&mut self, attempt: u32, rto: Duration) -> io::Result<()> {
+        let hello = InitHello {
+            channel: self.channel_id(),
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            ext: Extensions { modes: Some(Decoder::supported_modes()), ..Default::default() },
+        };
+        let (handshake, packet) = Initiator::start(
+            Flavor::Peer,
+            &self.cfg.identity,
+            &self.cfg.peer,
+            Some(&self.cfg.psk),
+            &hello,
+        )
+        .map_err(Self::proto_err)?;
+        self.phase = Phase::Calling {
+            handshake: Box::new(handshake),
+            attempt,
+            rto,
+            retry_at: Instant::now() + rto,
+        };
+        self.emit(Event::HandshakeSent { attempt });
+        self.send_raw(&packet).await
+    }
+
+    fn install_session(&mut self, session: Session) {
+        self.session = Some(session);
+        self.phase = Phase::Active;
+        self.confirmed = false;
+        self.accepted = false;
+        self.pending_calls.clear();
+        self.acks.clear();
+        self.pongs.clear();
+        self.seen_seq = [false; 256];
+        self.report_loss.reset();
+        self.stats_loss.reset();
+        self.last_rx = Instant::now();
+        self.ping_at = Instant::now();
+    }
+
+    async fn on_hs_resp(&mut self, packet: &[u8]) -> io::Result<()> {
+        let Phase::Calling { handshake, .. } = &mut self.phase else { return Ok(()) };
+        if wire::channel(packet).ok() != Some(handshake.local_channel()) {
+            return Ok(());
+        }
+        // A forged or damaged response leaves the handshake waiting.
+        let Ok((session, _hello)) = handshake.finish(packet) else {
+            self.auth_failures += 1;
+            return Ok(());
+        };
+        self.install_session(session);
+        // The responder has proven itself by answering.
+        self.mark_confirmed();
+        // The listener may not alert or accept before it sees a transport
+        // packet, so send one at once; it carries the first ping.
+        self.flush_control(Instant::now()).await
+    }
+
+    async fn on_hs_init(&mut self, packet: &[u8], from: SocketAddr) -> io::Result<()> {
+        if !matches!(self.cfg.role, Role::Listener) {
+            return Ok(());
+        }
+        let Ok((responder, hello)) = Responder::read(Flavor::Peer, &self.cfg.identity, packet) else {
+            self.auth_failures += 1;
+            return Ok(());
+        };
+        if responder.remote_static() != &self.cfg.peer || hello.timestamp_ms <= self.last_init_timestamp {
+            return Ok(());
+        }
+        let resp = RespHello {
+            channel: self.channel_id(),
+            ext: Extensions { modes: Some(Decoder::supported_modes()), ..Default::default() },
+        };
+        let (session, answer) =
+            responder.respond(Some(&self.cfg.psk), &resp).map_err(Self::proto_err)?;
+        self.last_init_timestamp = hello.timestamp_ms;
+        self.remote = Some(from);
+        self.install_session(session);
+        self.send_raw(&answer).await
+    }
+
+    fn mark_confirmed(&mut self) {
+        if self.confirmed {
+            return;
+        }
+        self.confirmed = true;
+        self.secure_since = Some(Instant::now());
+        if let (Some(session), Some(remote)) = (&self.session, self.remote) {
+            self.emit(Event::Secure { remote, handshake_hash: *session.handshake_hash() });
+        }
+        if matches!(self.cfg.role, Role::Listener) {
+            // Auto-answer. A front end with a ring/answer step will gate this.
+            self.queue_call(CallOp::Accept);
+            self.set_accepted();
+        }
+    }
+
+    fn set_accepted(&mut self) {
+        if !self.accepted {
+            self.accepted = true;
+            self.emit(Event::Accepted);
+        }
+    }
+
+    // ---- Receiving -------------------------------------------------------
+
+    async fn on_packet(&mut self, packet: &[u8], from: SocketAddr) -> io::Result<Option<EndReason>> {
+        match wire::packet_type(packet) {
+            Ok(wire::TYPE_HS_INIT) => self.on_hs_init(packet, from).await?,
+            Ok(wire::TYPE_HS_RESP) => self.on_hs_resp(packet).await?,
+            Ok(wire::TYPE_TRANSPORT) => return self.on_transport(packet, from).await,
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    async fn on_transport(&mut self, packet: &[u8], from: SocketAddr) -> io::Result<Option<EndReason>> {
+        let Some(session) = &mut self.session else { return Ok(None) };
+        if wire::channel(packet).ok() != Some(session.local_channel()) {
+            return Ok(None);
+        }
+        let opened = match session.open(packet) {
+            Ok(opened) => opened,
+            Err(samband_proto::Error::Replay) => {
+                self.replays += 1;
+                return Ok(None);
+            }
+            Err(_) => {
+                self.auth_failures += 1;
+                return Ok(None);
+            }
+        };
+        let now = Instant::now();
+        self.last_rx = now;
+        self.rx_packets += 1;
+        self.rx_bytes += packet.len() + ip_overhead(&from);
+        self.report_loss.received();
+        self.stats_loss.received();
+        // An authentic packet from a new address means the peer moved.
+        if self.remote != Some(from) {
+            self.remote = Some(from);
+            self.emit(Event::Roamed { remote: from });
+        }
+        self.mark_confirmed();
+
+        // Unknown or malformed contents of an authentic packet are ignored.
+        let records = record::decode(&opened.plaintext).unwrap_or_default();
+        let mut remote_hangup = false;
+        for rec in records {
+            match rec {
+                Record::Media(media) => {
+                    self.update_jitter(now, media.timestamp);
+                    self.playout.insert(&media);
+                }
+                Record::Report(report) => self.remote_report = Some(report),
+                Record::Call(Call { seq, op }) => {
+                    self.acks.push(seq);
+                    if !std::mem::replace(&mut self.seen_seq[usize::from(seq)], true) {
+                        match op {
+                            CallOp::Accept => self.set_accepted(),
+                            CallOp::Hangup { .. } | CallOp::Reject { .. } => remote_hangup = true,
+                            CallOp::Ringing | CallOp::Mode { .. } => {}
+                        }
+                    }
+                }
+                // A CALL operation we do not know still has to be acknowledged.
+                Record::Unknown { kind: 3, body } => self.acks.extend(body.first()),
+                Record::Ping { id } => self.pongs.push((id, now)),
+                Record::Pong { id, hold_ms } => {
+                    if let Some((_, sent)) = self.ping_sent.take_if(|(sent_id, _)| *sent_id == id) {
+                        let rtt = now.duration_since(sent).as_secs_f32() * 1000.0 - f32::from(hold_ms);
+                        self.rtt_ms = Some(rtt.max(0.0));
+                    }
+                }
+                Record::Ack { seq } => self.pending_calls.retain(|p| p.seq != seq),
+                Record::Pad(_) | Record::Unknown { .. } => {}
+            }
+        }
+        if remote_hangup {
+            // Acknowledge before leaving so the peer can stop retransmitting.
+            self.flush_control(now).await?;
+            return Ok(Some(EndReason::RemoteHangup));
+        }
+        if self.hangup_deadline.is_some() && self.pending_calls.is_empty() {
+            return Ok(Some(EndReason::LocalHangup));
+        }
+        Ok(None)
+    }
+
+    /// RFC 3550 interarrival jitter, against the 20 ms media clock.
+    fn update_jitter(&mut self, now: Instant, timestamp: u16) {
+        if let Some((prev_time, prev_ts)) = self.last_media {
+            let arrival = now.duration_since(prev_time).as_secs_f32() * 1000.0;
+            let media = f32::from(timestamp.wrapping_sub(prev_ts) as i16) * 20.0;
+            self.jitter_ms += ((arrival - media).abs() - self.jitter_ms) / 16.0;
+        }
+        self.last_media = Some((now, timestamp));
+    }
+
+    // ---- Sending ---------------------------------------------------------
+
+    fn queue_call(&mut self, op: CallOp) {
+        self.pending_calls.push(PendingCall { seq: self.next_seq, op, sent_at: None });
+        self.next_seq = self.next_seq.wrapping_add(1);
+    }
+
+    fn begin_hangup(&mut self) -> Option<EndReason> {
+        if self.session.is_none() || !self.confirmed {
+            return Some(EndReason::LocalHangup);
+        }
+        if self.hangup_deadline.is_none() {
+            self.queue_call(CallOp::Hangup { reason: REASON_NORMAL });
+            self.hangup_deadline = Some(Instant::now() + HANGUP_WAIT);
+        }
+        None
+    }
+
+    fn call_rto(&self) -> Duration {
+        let rtt = self.rtt_ms.unwrap_or(600.0);
+        Duration::from_secs_f32((rtt * 2.5 / 1000.0).clamp(1.0, 10.0))
+    }
+
+    /// Control records that are due now.
+    fn due_control(&mut self, now: Instant) -> Vec<Record> {
+        let mut records: Vec<Record> = Vec::new();
+        records.extend(self.acks.drain(..).map(|seq| Record::Ack { seq }));
+        records.extend(self.pongs.drain(..).map(|(id, at)| Record::Pong {
+            id,
+            hold_ms: now.duration_since(at).as_millis().min(u128::from(u16::MAX)) as u16,
+        }));
+        let rto = self.call_rto();
+        for pending in &mut self.pending_calls {
+            if pending.sent_at.is_none_or(|at| now.duration_since(at) >= rto) {
+                pending.sent_at = Some(now);
+                records.push(Record::Call(Call { seq: pending.seq, op: pending.op }));
+            }
+        }
+        if now >= self.ping_at {
+            self.ping_at = now + PING_INTERVAL;
+            self.next_ping_id = self.next_ping_id.wrapping_add(1);
+            self.ping_sent = Some((self.next_ping_id, now));
+            records.push(Record::Ping { id: self.next_ping_id });
+        }
+        if now >= self.report_at {
+            self.report_at = now + REPORT_INTERVAL;
+            let highest = self.session.as_ref().and_then(Session::highest_received);
+            let (expected, received) = self.report_loss.take(highest);
+            records.push(Record::Report(Report {
+                expected: expected.min(u32::from(u16::MAX)) as u16,
+                received: received.min(u32::from(u16::MAX)) as u16,
+                jitter_ms: self.jitter_ms.min(f32::from(u16::MAX)) as u16,
+                buffer_ms: self.playout.depth_ms().min(u32::from(u16::MAX)) as u16,
+            }));
+        }
+        records
+    }
+
+    fn control_is_due(&self, now: Instant) -> bool {
+        let rto = self.call_rto();
+        !self.acks.is_empty()
+            || !self.pongs.is_empty()
+            || now >= self.ping_at
+            || now >= self.report_at
+            || self.pending_calls.iter().any(|p| p.sent_at.is_none_or(|at| now.duration_since(at) >= rto))
+    }
+
+    /// Send whatever control is due in a packet of its own.
+    async fn flush_control(&mut self, now: Instant) -> io::Result<()> {
+        let records = self.due_control(now);
+        self.send_records(&records).await
+    }
+
+    // ---- Timer -----------------------------------------------------------
+
+    async fn on_tick(&mut self) -> io::Result<Option<EndReason>> {
+        let now = Instant::now();
+
+        if let Phase::Calling { attempt, rto, retry_at, .. } = &self.phase {
+            if now >= *retry_at {
+                if *attempt >= HANDSHAKE_ATTEMPTS {
+                    return Ok(Some(EndReason::NoAnswer));
+                }
+                let (attempt, rto) = (*attempt + 1, (*rto * 3 / 2).min(HANDSHAKE_RTO_MAX));
+                self.start_handshake(attempt, rto).await?;
+            }
+            return Ok(None);
+        }
+        if self.session.is_none() {
+            return Ok(None);
+        }
+
+        if let Some(deadline) = self.hangup_deadline
+            && now >= deadline
+        {
+            return Ok(Some(EndReason::LocalHangup));
+        }
+        if now.duration_since(self.last_rx) >= IDLE_TIMEOUT {
+            return Ok(Some(EndReason::Timeout));
+        }
+
+        // Outgoing audio.
+        let mut media = None;
+        if self.accepted && self.hangup_deadline.is_none() && !self.source_done {
+            let mut chunk = [0i16; CHUNK];
+            let read = self.source.as_mut().map_or(SourceRead::Pending, |s| s.read(&mut chunk));
+            match read {
+                SourceRead::Chunk => {
+                    self.mic_level.feed(&chunk);
+                    self.sending_media = true;
+                    media = self.packetizer.push(&chunk).map_err(io::Error::other)?;
+                }
+                SourceRead::Pending => {
+                    if std::mem::take(&mut self.sending_media) {
+                        media = self.packetizer.finish().map_err(io::Error::other)?;
+                    }
+                    self.packetizer.idle();
+                }
+                SourceRead::End => {
+                    self.source_done = true;
+                    self.sending_media = false;
+                    media = self.packetizer.finish().map_err(io::Error::other)?;
+                    self.begin_hangup();
+                }
+            }
+        } else {
+            self.packetizer.idle();
+        }
+
+        // Incoming audio.
+        if self.accepted {
+            let chunk = self.playout.pull();
+            self.speaker_level.feed(&chunk);
+            if let Some(sink) = &mut self.sink {
+                sink.write(&chunk);
+            }
+        }
+
+        // While media is flowing, control waits for the next media packet
+        // instead of costing a packet of its own: on a 2.4 kbit/s link every
+        // extra packet is 49 bytes of pure overhead.
+        if let Some(media) = media {
+            let mut records = self.due_control(now);
+            records.push(Record::Media(media));
+            self.send_records(&records).await?;
+        } else if !self.sending_media && self.control_is_due(now) {
+            self.flush_control(now).await?;
+        }
+
+        if now >= self.stats_at {
+            self.emit_stats(now);
+        }
+        Ok(None)
+    }
+
+    fn emit_stats(&mut self, now: Instant) {
+        let interval = (now - (self.stats_at - STATS_INTERVAL)).as_secs_f32();
+        self.stats_at = now + STATS_INTERVAL;
+        let bps = |bytes: usize| (bytes as f32 * 8.0 / interval) as u32;
+        let highest = self.session.as_ref().and_then(Session::highest_received);
+        let (expected, received) = self.stats_loss.take(highest);
+        let stats = Stats {
+            elapsed: self.secure_since.map_or(Duration::ZERO, |t| now - t),
+            profile: self.packetizer.profile().name,
+            tx_bps: bps(std::mem::take(&mut self.tx_bytes)),
+            rx_bps: bps(std::mem::take(&mut self.rx_bytes)),
+            tx_packets: self.tx_packets,
+            rx_packets: self.rx_packets,
+            rx_loss_percent: if expected == 0 {
+                0.0
+            } else {
+                100.0 * (expected - received) as f32 / expected as f32
+            },
+            jitter_ms: self.jitter_ms,
+            rtt_ms: self.rtt_ms,
+            buffer_ms: self.playout.depth_ms(),
+            playout: self.playout.stats(),
+            auth_failures: self.auth_failures,
+            replays: self.replays,
+            remote: self.remote_report,
+            mic_dbfs: self.mic_level.take_dbfs(),
+            speaker_dbfs: self.speaker_level.take_dbfs(),
+        };
+        self.emit(Event::Stats(stats));
+    }
+}
+
+fn ip_overhead(addr: &SocketAddr) -> usize {
+    if addr.is_ipv4() { IPV4_UDP_HEADERS } else { IPV6_UDP_HEADERS }
+}

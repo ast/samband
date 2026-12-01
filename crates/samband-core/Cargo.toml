@@ -1,0 +1,12 @@
+[package]
+name = "samband-core"
+description = "Platform-neutral call engine for Samband"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-proto = { path = "../samband-proto" }
+samband-media = { path = "../samband-media" }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }

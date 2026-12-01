@@ -1,0 +1,20 @@
+[package]
+name = "samband-cli"
+description = "Command-line Samband client for testing and automation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "samband"
+path = "src/main.rs"
+
+[dependencies]
+samband-core = { path = "../samband-core" }
+samband-media = { path = "../samband-media" }
+samband-proto = { path = "../samband-proto" }
+tokio = { version = "1", features = ["rt", "macros", "signal", "time", "sync"] }
+clap = { version = "4", features = ["derive"] }
+hound = "3"
+hex = "0.4"

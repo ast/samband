@@ -1,0 +1,15 @@
+[package]
+name = "samband-media"
+description = "Codecs, bitrate profiles, packetisation and playout buffer for Samband"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-proto = { path = "../samband-proto" }
+opus = "0.4"
+thiserror = "2"
+
+[build-dependencies]
+pkg-config = "0.3"

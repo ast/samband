@@ -22,3 +22,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Protocol version carried in handshake payloads.
 pub const VERSION: u8 = 1;
+
+/// Default UDP port of a relay (the 1000th prime).
+pub const RELAY_PORT: u16 = 7919;
+/// Default UDP port of a client's direct listener (the 1001st prime).
+pub const DIRECT_PORT: u16 = 7927;

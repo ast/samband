@@ -1,0 +1,249 @@
+//! `samband`: command-line client for direct calls, mainly for testing.
+
+mod wav;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use samband_core::audio::{AudioSink, AudioSource};
+use samband_core::{CallConfig, Command, EndReason, Event, Identity, PROFILES, Profile, Role, Stats};
+use samband_proto::DIRECT_PORT;
+use samband_proto::handshake::NO_PSK;
+use tokio::sync::mpsc;
+
+#[derive(Parser)]
+#[command(name = "samband", version, about = "Narrowband encrypted voice calls")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a key file and print its public key.
+    Keygen { file: PathBuf },
+    /// Print the public key of a key file.
+    Pubkey { file: PathBuf },
+    /// List the bitrate profiles.
+    Profiles,
+    /// Call a peer at a known address.
+    Call {
+        /// Address of the peer, host:port.
+        remote: SocketAddr,
+        #[command(flatten)]
+        opts: CallOpts,
+    },
+    /// Wait for the peer to call.
+    Listen {
+        #[command(flatten)]
+        opts: CallOpts,
+    },
+}
+
+#[derive(Args)]
+struct CallOpts {
+    /// Our key file (see `keygen`).
+    #[arg(long)]
+    key: PathBuf,
+    /// The peer's public key, hex.
+    #[arg(long)]
+    peer: String,
+    /// Pairing secret shared with the peer, 64 hex digits.
+    #[arg(long)]
+    psk: Option<String>,
+    /// Local address to bind. Default: port 7927 when listening, any port when calling.
+    #[arg(long)]
+    bind: Option<SocketAddr>,
+    /// Bitrate profile for what we send (see `profiles`).
+    #[arg(long, default_value = "p3")]
+    profile: String,
+    /// WAV file to send (16-bit PCM; 8, 16, 24 or 48 kHz). The call ends when it does.
+    #[arg(long = "in")]
+    input: Option<PathBuf>,
+    /// WAV file to record received audio to.
+    #[arg(long = "out")]
+    output: Option<PathBuf>,
+    /// Hang up after this many seconds.
+    #[arg(long)]
+    duration: Option<f32>,
+    /// Playout buffer start delay in milliseconds.
+    #[arg(long, default_value_t = 120)]
+    playout_delay: u32,
+    /// Testing aid: drop this percentage of outgoing packets.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
+    drop: u8,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Cmd::Keygen { file } => {
+            let identity = Identity::generate().map_err(|e| e.to_string())?;
+            write_key(&file, &identity)?;
+            println!("{}", hex::encode(identity.public()));
+            Ok(())
+        }
+        Cmd::Pubkey { file } => {
+            println!("{}", hex::encode(read_key(&file)?.public()));
+            Ok(())
+        }
+        Cmd::Profiles => {
+            println!("name  codec          packet  wire rate (IPv4)");
+            for p in PROFILES {
+                let codec = format!("{:?}", p.codec);
+                println!("{:<5} {:<38} {:>4} ms  {:>6.2} kbit/s", p.name, codec, p.packet_ms, p.wire_bitrate() as f32 / 1000.0);
+            }
+            Ok(())
+        }
+        Cmd::Call { remote, opts } => call(Role::Caller { remote }, opts),
+        Cmd::Listen { opts } => call(Role::Listener, opts),
+    }
+}
+
+fn write_key(path: &Path, identity: &Identity) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    writeln!(file, "{}", hex::encode(identity.secret())).map_err(|e| e.to_string())
+}
+
+fn read_key(path: &Path) -> Result<Identity, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Identity::from_secret(parse_key(text.trim(), "key file")?))
+}
+
+fn parse_key(text: &str, what: &str) -> Result<[u8; 32], String> {
+    hex::decode(text)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| format!("{what} must be 64 hex digits"))
+}
+
+fn call(role: Role, opts: CallOpts) -> Result<(), String> {
+    let profile: &'static Profile = Profile::by_name(&opts.profile)
+        .ok_or_else(|| format!("unknown profile '{}' (see `samband profiles`)", opts.profile))?;
+    let listening = matches!(role, Role::Listener);
+    let bind = opts.bind.unwrap_or_else(|| {
+        SocketAddr::from(([0, 0, 0, 0], if listening { DIRECT_PORT } else { 0 }))
+    });
+    let cfg = CallConfig {
+        identity: read_key(&opts.key)?,
+        peer: parse_key(&opts.peer, "--peer")?,
+        psk: opts.psk.as_deref().map(|p| parse_key(p, "--psk")).transpose()?.unwrap_or(NO_PSK),
+        role,
+        bind,
+        profile,
+        playout_delay_ms: opts.playout_delay,
+        drop_percent: opts.drop,
+    };
+
+    let source: Option<Box<dyn AudioSource>> = match &opts.input {
+        Some(path) => {
+            let wav = wav::WavSource::open(path)?;
+            eprintln!("sending {} ({:.1} s) with profile {}", path.display(), wav.seconds(), profile.name);
+            Some(Box::new(wav))
+        }
+        None => None,
+    };
+    let sink: Option<Box<dyn AudioSink>> = match &opts.output {
+        Some(path) => Some(Box::new(wav::WavSink::create(path)?)),
+        None => None,
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let reason = runtime.block_on(async move {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                print_event(&event);
+            }
+        });
+        let hangup = command_tx.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = hangup.send(Command::Hangup);
+            }
+        });
+        if let Some(seconds) = opts.duration {
+            let hangup = command_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f32(seconds)).await;
+                let _ = hangup.send(Command::Hangup);
+            });
+        }
+        samband_core::run(cfg, source, sink, event_tx, command_rx).await
+    });
+    match reason.map_err(|e| e.to_string())? {
+        EndReason::LocalHangup => eprintln!("call ended: we hung up"),
+        EndReason::RemoteHangup => eprintln!("call ended: peer hung up"),
+        EndReason::Timeout => return Err("call lost: nothing received from the peer for 15 s".into()),
+        EndReason::NoAnswer => return Err("no answer to the handshake".into()),
+    }
+    Ok(())
+}
+
+fn print_event(event: &Event) {
+    match event {
+        Event::Listening(addr) => eprintln!("bound to {addr}"),
+        Event::HandshakeSent { attempt } => eprintln!("handshake sent (attempt {attempt})"),
+        Event::Secure { remote, handshake_hash } => {
+            eprintln!("SECURE with {remote}, session {}", hex::encode(&handshake_hash[..8]))
+        }
+        Event::Accepted => eprintln!("call accepted"),
+        Event::Roamed { remote } => eprintln!("peer moved to {remote}"),
+        Event::Stats(stats) => print_stats(stats),
+    }
+}
+
+fn print_stats(s: &Stats) {
+    let kbit = |bps: u32| bps as f32 / 1000.0;
+    let level = |db: Option<f32>| db.map_or("  --".to_string(), |d| format!("{d:4.0}"));
+    let rtt = s.rtt_ms.map_or("--".to_string(), |r| format!("{r:.0}"));
+    let peer = s.remote.map_or("peer: no report yet".to_string(), |r| {
+        let loss = if r.expected == 0 {
+            0.0
+        } else {
+            100.0 * f32::from(r.expected.saturating_sub(r.received)) / f32::from(r.expected)
+        };
+        format!("peer sees loss {loss:.0}% jit {}ms buf {}ms", r.jitter_ms, r.buffer_ms)
+    });
+    println!(
+        "[{:4.0}s] {} tx {:5.2}k rx {:5.2}k | loss {:3.0}% jit {:3.0}ms rtt {rtt}ms buf {}ms conceal {} late {} dry {} | auth-fail {} replay {} | {peer} | mic {} spk {} dBFS",
+        s.elapsed.as_secs_f32(),
+        s.profile,
+        kbit(s.tx_bps),
+        kbit(s.rx_bps),
+        s.rx_loss_percent,
+        s.jitter_ms,
+        s.buffer_ms,
+        s.playout.concealed_units,
+        s.playout.late,
+        s.playout.underruns,
+        s.auth_failures,
+        s.replays,
+        level(s.mic_dbfs),
+        level(s.speaker_dbfs),
+    );
+}

@@ -352,6 +352,10 @@ with keys in unpadded base32 (RFC 4648), any number of `r` (relay) entries
 and optional `d` (direct) entries: addresses where the client itself listens
 for HS_INIT, for a station with a public address or forwarded port.
 
+**Default ports.** When an address omits the port, a relay is on UDP port
+7919 and a client's direct listener on UDP port 7927 (the 1000th and 1001st
+primes; neither is assigned by IANA). Any port may be used.
+
 - **Registration.** A client opens a Relay-flavor session to the relay and
   keeps it alive with empty transport packets (about every 25 s) so its NAT
   mapping stays open. The relay learns the client's public key from the
