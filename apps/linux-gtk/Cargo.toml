@@ -11,7 +11,7 @@ samband-core = { path = "../../crates/samband-core" }
 samband-panel = { path = "../../crates/samband-panel" }
 samband-platform = { path = "../../crates/samband-platform" }
 samband-proto = { path = "../../crates/samband-proto" }
-gtk = { package = "gtk4", version = "0.11" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
 cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 hex = "0.4"

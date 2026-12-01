@@ -31,7 +31,7 @@ fn say(severity: Severity, text: impl Into<String>) -> Diagnosis {
 pub(crate) fn diagnose(panel: &Panel, prev: Option<&Stats>) -> Diagnosis {
     use Severity::*;
     match &panel.link {
-        Link::Idle => return say(Notice, "Not configured: enter the contact's key in SETUP."),
+        Link::Idle => return say(Notice, "Not configured: enter the contact's key under Setup."),
         Link::Registering => return say(Notice, "Contacting the relay. No answer yet."),
         Link::Standby => return say(Nominal, "Standing by for a call."),
         Link::Calling { attempt } if *attempt <= 1 => {
@@ -46,7 +46,7 @@ pub(crate) fn diagnose(panel: &Panel, prev: Option<&Stats>) -> Diagnosis {
                 ),
             );
         }
-        Link::Ringing => return say(Notice, "Incoming call from the authenticated contact. ANSWER to accept."),
+        Link::Ringing => return say(Notice, "Incoming call from the authenticated contact. Press Answer to accept."),
         Link::Secure => {
             return say(Nominal, match panel.role {
                 Role::Caller => "Secure session up. Waiting for the peer to answer.",

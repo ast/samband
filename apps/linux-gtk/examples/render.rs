@@ -1,5 +1,6 @@
-//! Renders the panel to a PNG with synthetic data, to check the drawing
-//! without a display:
+//! Renders the drawn instruments (packet strip and graphs) to a PNG with
+//! synthetic data, on dark and light backgrounds, to check them without a
+//! display:
 //!
 //!   cargo run -p samband-gtk --example render -- out.png [scene]
 //!
@@ -89,10 +90,27 @@ fn main() {
         }
     }
 
-    let (width, height) = (1000, 660);
+    // The strip and the graphs, once on a dark and once on a light
+    // background, as they would sit inside the window.
+    let (width, height, margin) = (1000, 560, 16.0);
     let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height).expect("surface");
     let cr = cairo::Context::new(&surface).expect("context");
-    samband_gtk::draw::draw(&cr, f64::from(width), f64::from(height), &panel, true);
+    let inner = f64::from(width) - 2.0 * margin;
+    for (row, (background, text)) in
+        [((0.14, 0.14, 0.14), (1.0, 1.0, 1.0)), ((0.98, 0.98, 0.98), (0.12, 0.12, 0.12))].into_iter().enumerate()
+    {
+        let top = row as f64 * f64::from(height) / 2.0;
+        cr.set_source_rgb(background.0, background.1, background.2);
+        cr.rectangle(0.0, top, f64::from(width), f64::from(height) / 2.0);
+        cr.fill().expect("fill");
+        let theme = samband_gtk::draw::Theme { text };
+        cr.save().expect("save");
+        cr.translate(margin, top + margin);
+        samband_gtk::draw::strip(&cr, inner, 44.0, &panel, theme);
+        cr.translate(0.0, 44.0 + margin);
+        samband_gtk::draw::graphs(&cr, inner, 170.0, &panel, theme);
+        cr.restore().expect("restore");
+    }
     drop(cr);
     let mut file = std::fs::File::create(&path).expect("create output file");
     surface.write_to_png(&mut file).expect("write png");

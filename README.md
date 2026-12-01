@@ -84,15 +84,17 @@ speaker levels, wire bitrates, loss in both directions, round trip, jitter
 and playout buffer with 60 s of history, a strip of the most recent incoming
 packets (received, lost, reordered, rejected), integrity counters, a
 timestamped log of the connection, and one line saying what is wrong, if
-anything. In simplex, hold the TALK button or the space bar to transmit.
+anything. It uses native GTK widgets and the system theme, light or dark; only
+the graphs and the packet strip are drawn by the app. With Duplex off, hold
+Hold to Talk or the space bar to transmit.
 
 The microphone and speaker are opened only while a call is up. The key is in
 `~/.local/share/samband/identity.key` and the settings in
 `~/.config/samband/settings.conf`; `SAMBAND_HOME` moves both, which lets two
 stations run on one machine (with `SAMBAND_PORT` for the second listener).
 
-`cargo run -p samband-gtk --example render -- panel.png lossy` draws the
-panel to an image with synthetic data.
+`cargo run -p samband-gtk --example render -- drawn.png lossy` draws the graphs
+and the packet strip to an image with synthetic data.
 
 ## Relay
 
