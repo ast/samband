@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use samband_core::audio::{AudioSink, AudioSource};
-use samband_core::{CallConfig, Command, EndReason, Event, Identity, PROFILES, Profile, Role, Stats};
-use samband_proto::DIRECT_PORT;
+use samband_core::{
+    CallConfig, Command, EndReason, Event, Identity, PROFILES, Profile, Role, Route, Stats,
+};
+use samband_proto::{DIRECT_PORT, RELAY_PORT};
 use samband_proto::handshake::NO_PSK;
 use tokio::sync::mpsc;
 
@@ -31,10 +33,11 @@ enum Cmd {
     Profiles,
     /// Show the default microphone and speaker.
     Devices,
-    /// Call a peer at a known address.
+    /// Call a peer, directly at a known address or through a relay.
     Call {
-        /// Address of the peer, host:port.
-        remote: SocketAddr,
+        /// Address of the peer, host:port, for a direct call.
+        #[arg(required_unless_present = "relay")]
+        remote: Option<SocketAddr>,
         #[command(flatten)]
         opts: CallOpts,
     },
@@ -56,6 +59,12 @@ struct CallOpts {
     /// Pairing secret shared with the peer, 64 hex digits.
     #[arg(long)]
     psk: Option<String>,
+    /// Go through this relay (host:port or host; default port 7919) instead of calling directly.
+    #[arg(long, requires = "relay_key", conflicts_with = "remote")]
+    relay: Option<String>,
+    /// The relay's public key, hex.
+    #[arg(long, requires = "relay")]
+    relay_key: Option<String>,
     /// Local address to bind. Default: port 7927 when listening, any port when calling.
     #[arg(long)]
     bind: Option<SocketAddr>,
@@ -121,8 +130,8 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("speaker:    {}", output.as_deref().unwrap_or("none"));
             Ok(())
         }
-        Cmd::Call { remote, opts } => call(Role::Caller { remote }, opts),
-        Cmd::Listen { opts } => call(Role::Listener, opts),
+        Cmd::Call { remote, opts } => call(Role::Caller, remote, opts),
+        Cmd::Listen { opts } => call(Role::Listener, None, opts),
     }
 }
 
@@ -150,18 +159,40 @@ fn parse_key(text: &str, what: &str) -> Result<[u8; 32], String> {
         .ok_or_else(|| format!("{what} must be 64 hex digits"))
 }
 
-fn call(role: Role, opts: CallOpts) -> Result<(), String> {
+fn resolve_relay(text: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let with_port = if text.parse::<SocketAddr>().is_ok() || text.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+        text.to_string()
+    } else {
+        format!("{text}:{RELAY_PORT}")
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("--relay {text}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("--relay {text}: no address found"))
+}
+
+fn call(role: Role, remote: Option<SocketAddr>, opts: CallOpts) -> Result<(), String> {
     let profile: &'static Profile = Profile::by_name(&opts.profile)
         .ok_or_else(|| format!("unknown profile '{}' (see `samband profiles`)", opts.profile))?;
-    let listening = matches!(role, Role::Listener);
+    let route = match (&opts.relay, &opts.relay_key) {
+        (Some(relay), Some(key)) => {
+            Route::Relay { addr: resolve_relay(relay)?, key: parse_key(key, "--relay-key")? }
+        }
+        _ => Route::Direct { remote },
+    };
+    // Only a direct listener needs a well-known port.
+    let direct_listener = role == Role::Listener && matches!(route, Route::Direct { .. });
     let bind = opts.bind.unwrap_or_else(|| {
-        SocketAddr::from(([0, 0, 0, 0], if listening { DIRECT_PORT } else { 0 }))
+        SocketAddr::from(([0, 0, 0, 0], if direct_listener { DIRECT_PORT } else { 0 }))
     });
     let cfg = CallConfig {
         identity: read_key(&opts.key)?,
         peer: parse_key(&opts.peer, "--peer")?,
         psk: opts.psk.as_deref().map(|p| parse_key(p, "--psk")).transpose()?.unwrap_or(NO_PSK),
         role,
+        route,
         bind,
         profile,
         playout_delay_ms: opts.playout_delay,
@@ -221,6 +252,7 @@ fn call(role: Role, opts: CallOpts) -> Result<(), String> {
         EndReason::RemoteHangup => eprintln!("call ended: peer hung up"),
         EndReason::Timeout => return Err("call lost: nothing received from the peer for 15 s".into()),
         EndReason::NoAnswer => return Err("no answer to the handshake".into()),
+        EndReason::Unavailable => return Err("the peer is not registered at the relay".into()),
     }
     Ok(())
 }
@@ -228,6 +260,8 @@ fn call(role: Role, opts: CallOpts) -> Result<(), String> {
 fn print_event(event: &Event) {
     match event {
         Event::Listening(addr) => eprintln!("bound to {addr}"),
+        Event::Registered { relay } => eprintln!("registered at relay {relay}"),
+        Event::PipeOpen => eprintln!("relay opened a pipe to the peer"),
         Event::HandshakeSent { attempt } => eprintln!("handshake sent (attempt {attempt})"),
         Event::Secure { remote, handshake_hash } => {
             eprintln!("SECURE with {remote}, session {}", hex::encode(&handshake_hash[..8]))

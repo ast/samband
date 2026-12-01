@@ -64,8 +64,9 @@ Receivers MUST drop packets with a non-zero flag bit or an unknown type.
 
 Bytes 1-2 of every packet are the **channel ID** chosen by the *receiver* of
 the packet. It is used only to find the session a packet belongs to. It is not
-authenticated, and a relay rewrites it when forwarding (section 8). Channel ID
-0 is reserved for "not yet known".
+authenticated. Between two clients directly it is the ID the receiver chose
+in its hello; on a path through a relay it is the pipe ID the relay assigned
+(section 8.1). Channel ID 0 is reserved for "not yet known".
 
 ```
 HS_INIT     | 0x10 | channel = 0 (2) | Noise message 1          |
@@ -219,6 +220,9 @@ trailing bytes it does not understand in the body of a known record.
 | 5    | PONG   | `id (2)`, `hold_ms (2)`: time between receiving the PING and sending this |
 | 6    | ACK    | `seq (1)`: acknowledges the CALL record with that sequence number |
 | 7-9  | SAS    | Reserved, section 9.3 |
+| 16   | CONNECT | Client to relay only, section 8.1 |
+| 17   | CONNECTED | Relay to client only, section 8.1 |
+| 18   | UNAVAILABLE | Relay to client only, section 8.1 |
 
 A receiver of PING SHOULD answer with PONG promptly. Round-trip time is the
 time from PING to PONG minus `hold_ms`.
@@ -338,7 +342,7 @@ delay for rate:
 | Opus 12k    | 120 ms packet     | 120 ms   | 53 + 180      | 15.5 kbit/s |
 | Opus 24k    | 40 ms packet      | 40 ms    | 53 + 120      | 34.6 kbit/s |
 
-## 8. Relay (*Draft*)
+## 8. Relay
 
 A relay has a static key pair and a UDP address. No single relay is required
 for a call: relays are independent, share no state, and are interchangeable
@@ -356,31 +360,68 @@ for HS_INIT, for a station with a public address or forwarded port.
 7919 and a client's direct listener on UDP port 7927 (the 1000th and 1001st
 primes; neither is assigned by IANA). Any port may be used.
 
-- **Registration.** A client opens a Relay-flavor session to the relay and
-  keeps it alive with empty transport packets (about every 25 s) so its NAT
-  mapping stays open. The relay learns the client's public key from the
-  handshake and MAY refuse keys that are not on its allow list.
-- **Call setup.** Relay-specific records in the client-relay session ask the
-  relay to deliver an HS_INIT to a registered key and carry HS_RESP back. The
-  relay allocates a channel ID pair for the call.
-- **Forwarding.** For a transport packet arriving from address A with channel
-  ID *x*, the relay looks up (A, *x*), rewrites the channel ID to the one the
-  destination expects, and sends it on. It performs no cryptography on
-  forwarded packets and adds no bytes.
-- **Roaming.** A client whose address changed re-authenticates on its relay
-  session; the relay then moves the client's forwarding entries.
-- **Direct path.** Peers MAY exchange address candidates in records inside
-  the end-to-end session, probe them with PING, and move media to a path that
-  answers.
+### 8.1 Operation (*Stable*)
 
-### 8.1 Redundancy
+**Registration.** A client opens a Relay-flavor session with the relay
+(section 4; HS_INIT with channel ID 0). The relay learns the client's public
+key from the handshake and MAY refuse keys that are not on its allow list, by
+not answering. A client is *registered* while this session is alive. It keeps
+it alive, and its NAT mapping open, by sending a PING record about every 25 s,
+which the relay answers with PONG. A relay forgets a client it has not heard
+from for 120 s. A client that gets no answers for 70 s registers again with a
+new handshake; a new session from the same key replaces the old one.
+
+**Opening a pipe.** To reach a registered client, the caller sends on its own
+relay session:
+
+```
+CONNECT      | id (2) | target static public key (32) |
+```
+
+and repeats it every 2 s until answered. The relay answers each copy with the
+same result:
+
+```
+CONNECTED    | id (2) | pipe (2) |
+UNAVAILABLE  | id (2) | reason (1) |      reason 1 = not registered, 2 = busy
+```
+
+A **pipe** is a pair of channel IDs allocated by the relay, one per end,
+unique on that relay and different from the channel IDs either end uses for
+its own relay session. `pipe` is the caller's end.
+
+**Forwarding.** When a packet of any type arrives whose channel ID is one end
+of a pipe, and its source address is the registered address of that end's
+client, the relay replaces the channel ID with the other end's and sends the
+packet to the other client's registered address. Nothing else is changed, no
+cryptography is involved and no bytes are added. Packets from any other
+source address are dropped. A pipe unused for 120 s is removed.
+
+**Using a pipe.** The caller sends its end-to-end HS_INIT, and every later
+packet of that session, to the relay with the channel ID set to its pipe ID.
+The callee receives them from the relay's address carrying *its* pipe ID. A
+registered client that receives an HS_INIT from its relay on a channel ID
+that is not its relay session's treats that ID as a new pipe, and answers and
+continues the session on it. On a pipe, the channel IDs exchanged in the
+end-to-end hellos are not used for addressing.
+
+**Roaming.** The relay follows a client to whatever address its latest
+authenticated relay-session packet came from, for the session and for all of
+the client's pipes. A client whose address may have changed sends a PING on
+its relay session at once.
+
+**Direct path** (*Draft*). Peers MAY exchange address candidates in records
+inside the end-to-end session, probe them with PING, and move media to a path
+that answers.
+
+### 8.2 Redundancy (*Draft*)
 
 The design goal is that losing any one relay, before or during a call, costs
 at most a few seconds.
 
 - **Several relays at once.** A client SHOULD register with every relay in
   its own address (two or three are typical) and keep all registrations
-  alive. An idle registration costs one 21-byte packet per 25 s.
+  alive. An idle registration costs one 24-byte packet per 25 s.
 - **Calling.** The caller sends the *same* HS_INIT packet to every `d`
   address and through every relay of the callee, staggered by a short delay
   on narrow links. The callee answers the first copy on the path it arrived
@@ -406,11 +447,11 @@ at most a few seconds.
 Because relays see only ciphertext, a client can use relays run by different
 parties, including public ones, for redundancy without extending trust.
 
-### 8.2 What the relay learns
+### 8.3 What the relay learns
 
 The relay learns which keys register and which key calls which. It cannot
-read or undetectably alter calls. Record kinds and exact message formats for
-this section will be assigned when the reference relay is implemented.
+read or undetectably alter calls. The reference relay keeps all state in
+memory and logs no keys unless asked to.
 
 ## 9. Authenticating contacts (*Draft*)
 

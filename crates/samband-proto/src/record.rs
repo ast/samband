@@ -15,6 +15,9 @@ const KIND_CALL: u8 = 3;
 const KIND_PING: u8 = 4;
 const KIND_PONG: u8 = 5;
 const KIND_ACK: u8 = 6;
+const KIND_CONNECT: u8 = 16;
+const KIND_CONNECTED: u8 = 17;
+const KIND_UNAVAILABLE: u8 = 18;
 
 const MEDIA_START: u8 = 0x80;
 const MEDIA_END: u8 = 0x40;
@@ -40,6 +43,13 @@ pub enum Record {
     Pong { id: u16, hold_ms: u16 },
     /// Acknowledges the [`Call`] record with this sequence number.
     Ack { seq: u8 },
+    /// Client to relay: open a pipe to the client with this static key.
+    Connect { id: u16, target: [u8; 32] },
+    /// Relay to client: the pipe for request `id` exists; packets sent to
+    /// the relay with channel ID `pipe` reach the target.
+    Connected { id: u16, pipe: u16 },
+    /// Relay to client: request `id` failed (reason 1 = target not registered).
+    Unavailable { id: u16, reason: u8 },
     /// A kind this implementation does not know; ignored on receipt.
     Unknown { kind: u8, body: Vec<u8> },
 }
@@ -100,6 +110,9 @@ impl Record {
             Record::Ping { .. } => KIND_PING,
             Record::Pong { .. } => KIND_PONG,
             Record::Ack { .. } => KIND_ACK,
+            Record::Connect { .. } => KIND_CONNECT,
+            Record::Connected { .. } => KIND_CONNECTED,
+            Record::Unavailable { .. } => KIND_UNAVAILABLE,
             Record::Unknown { kind, .. } => *kind,
         }
     }
@@ -143,6 +156,9 @@ impl Record {
                 [id.to_be_bytes(), hold_ms.to_be_bytes()].concat()
             }
             Record::Ack { seq } => vec![*seq],
+            Record::Connect { id, target } => [&id.to_be_bytes()[..], target].concat(),
+            Record::Connected { id, pipe } => [id.to_be_bytes(), pipe.to_be_bytes()].concat(),
+            Record::Unavailable { id, reason } => vec![(id >> 8) as u8, *id as u8, *reason],
             Record::Unknown { kind, body } => {
                 if kind & FINAL != 0 {
                     return Err(Error::TooLarge("record kind"));
@@ -194,6 +210,16 @@ impl Record {
             (KIND_PING | KIND_PONG, _) => return Err(Error::Malformed("ping record")),
             (KIND_ACK, [seq, ..]) => Record::Ack { seq: *seq },
             (KIND_ACK, _) => return Err(Error::Malformed("ack record")),
+            (KIND_CONNECT, b) if b.len() >= 34 => {
+                let mut target = [0u8; 32];
+                target.copy_from_slice(&b[2..34]);
+                Record::Connect { id: u16_at(0), target }
+            }
+            (KIND_CONNECTED, b) if b.len() >= 4 => Record::Connected { id: u16_at(0), pipe: u16_at(2) },
+            (KIND_UNAVAILABLE, b) if b.len() >= 3 => Record::Unavailable { id: u16_at(0), reason: b[2] },
+            (KIND_CONNECT | KIND_CONNECTED | KIND_UNAVAILABLE, _) => {
+                return Err(Error::Malformed("relay record"));
+            }
             _ => Record::Unknown { kind, body: body.to_vec() },
         })
     }
@@ -276,6 +302,9 @@ mod tests {
             Record::Ping { id: 0xbeef },
             Record::Pong { id: 0xbeef, hold_ms: 12 },
             Record::Ack { seq: 3 },
+            Record::Connect { id: 7, target: [9; 32] },
+            Record::Connected { id: 7, pipe: 0x4242 },
+            Record::Unavailable { id: 7, reason: 1 },
             Record::Media(Media {
                 start: true,
                 end: false,

@@ -1,0 +1,16 @@
+[package]
+name = "samband-relay"
+description = "sambandd: rendezvous and packet relay for Samband"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sambandd"
+path = "src/main.rs"
+
+# Deliberately small: no codecs, no audio, no UI, no database.
+[dependencies]
+samband-proto = { path = "../samband-proto" }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "signal"] }
