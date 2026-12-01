@@ -29,6 +29,8 @@ enum Cmd {
     Pubkey { file: PathBuf },
     /// List the bitrate profiles.
     Profiles,
+    /// Show the default microphone and speaker.
+    Devices,
     /// Call a peer at a known address.
     Call {
         /// Address of the peer, host:port.
@@ -66,6 +68,12 @@ struct CallOpts {
     /// WAV file to record received audio to.
     #[arg(long = "out")]
     output: Option<PathBuf>,
+    /// Send the default microphone.
+    #[arg(long, conflicts_with = "input")]
+    mic: bool,
+    /// Play received audio on the default speaker.
+    #[arg(long, conflicts_with = "output")]
+    speaker: bool,
     /// Hang up after this many seconds.
     #[arg(long)]
     duration: Option<f32>,
@@ -105,6 +113,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 let codec = format!("{:?}", p.codec);
                 println!("{:<5} {:<38} {:>4} ms  {:>6.2} kbit/s", p.name, codec, p.packet_ms, p.wire_bitrate() as f32 / 1000.0);
             }
+            Ok(())
+        }
+        Cmd::Devices => {
+            let (input, output) = samband_platform::audio::default_devices();
+            println!("microphone: {}", input.as_deref().unwrap_or("none"));
+            println!("speaker:    {}", output.as_deref().unwrap_or("none"));
             Ok(())
         }
         Cmd::Call { remote, opts } => call(Role::Caller { remote }, opts),
@@ -154,17 +168,24 @@ fn call(role: Role, opts: CallOpts) -> Result<(), String> {
         drop_percent: opts.drop,
     };
 
-    let source: Option<Box<dyn AudioSource>> = match &opts.input {
-        Some(path) => {
+    // Keeps the sound devices open for the duration of the call.
+    let (_live, microphone, speaker) = samband_platform::audio::open(opts.mic, opts.speaker)?;
+    let source: Option<Box<dyn AudioSource>> = match (&opts.input, microphone) {
+        (Some(path), _) => {
             let wav = wav::WavSource::open(path)?;
             eprintln!("sending {} ({:.1} s) with profile {}", path.display(), wav.seconds(), profile.name);
             Some(Box::new(wav))
         }
-        None => None,
+        (None, Some(mic)) => {
+            eprintln!("sending the microphone with profile {}; Ctrl-C hangs up", profile.name);
+            Some(Box::new(mic))
+        }
+        (None, None) => None,
     };
-    let sink: Option<Box<dyn AudioSink>> = match &opts.output {
-        Some(path) => Some(Box::new(wav::WavSink::create(path)?)),
-        None => None,
+    let sink: Option<Box<dyn AudioSink>> = match (&opts.output, speaker) {
+        (Some(path), _) => Some(Box::new(wav::WavSink::create(path)?)),
+        (None, Some(speaker)) => Some(Box::new(speaker)),
+        (None, None) => None,
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()

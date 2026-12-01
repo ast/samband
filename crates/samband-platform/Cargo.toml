@@ -1,0 +1,12 @@
+[package]
+name = "samband-platform"
+description = "Desktop implementations of the platform traits Samband's core needs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+samband-core = { path = "../samband-core" }
+samband-media = { path = "../samband-media" }
+cpal = "0.18"
