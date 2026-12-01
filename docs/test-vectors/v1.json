@@ -1,0 +1,47 @@
+{
+  "description": "Samband protocol v1 test vectors. All values are hex. See docs/PROTOCOL.md.",
+  "frame_packing": {
+    "frame_bits": 28,
+    "frames": [
+      "12345670",
+      "9abcdef0",
+      "ff00ff00"
+    ],
+    "packed": "12345679abcdefff00ff00"
+  },
+  "peer_handshake": {
+    "handshake_hash": "5d87e5363ffe8b595e0763dfcc1638ede3900a276bd6849a2a1c8aea01ba2dd8",
+    "hs_init_packet": "10000079a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51af0225eb421886af8f54fb31289d49dcd82b0f6f3279d40d7cff913fece0c64adda7ccd61a4b4eb24a3fd88e9a2f9a22239b65f931b6d7890d3a4ecc0acf00ad9f16d220998bcf8855188a53f50bbc936247b6632ea4b02baa58317451e",
+    "hs_resp_packet": "201111675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f3f2b2d0b084a409810e0b24e96251c327287a5c010f2020635",
+    "init_hello": {
+      "channel": "1111",
+      "ext_features": "00000001",
+      "ext_modes": "000100a0",
+      "ext_totp": 492039,
+      "timestamp_ms": 1800000000000
+    },
+    "initiator_ephemeral_private": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "initiator_static_private": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "initiator_static_public": "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f",
+    "psk": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "resp_hello": {
+      "channel": "2222",
+      "ext_modes": "00000080"
+    },
+    "responder_ephemeral_private": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "responder_static_private": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "responder_static_public": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254"
+  },
+  "transport": {
+    "initiator_to_responder": {
+      "counter": 0,
+      "packet": "3022220000ca8d437506afb51545bdb8ee9f588d65d7e35153679f9d4c7226eeff7cd7fe",
+      "plaintext": "8187010212345679abcdefff00ff00"
+    },
+    "responder_to_initiator": {
+      "counter": 0,
+      "packet": "301111000004d03fe81f22f3f6dcefb87b4ba021a3add75c870765e419b96e3cc66936db0d8357b2e04a61",
+      "plaintext": "020800640061002a014003070105020027019084beef"
+    }
+  }
+}
