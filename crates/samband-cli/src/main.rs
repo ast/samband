@@ -230,7 +230,7 @@ fn print_stats(s: &Stats) {
         format!("peer sees loss {loss:.0}% jit {}ms buf {}ms", r.jitter_ms, r.buffer_ms)
     });
     println!(
-        "[{:4.0}s] {} tx {:5.2}k rx {:5.2}k | loss {:3.0}% jit {:3.0}ms rtt {rtt}ms buf {}ms conceal {} late {} dry {} | auth-fail {} replay {} | {peer} | mic {} spk {} dBFS",
+        "[{:4.0}s] {} tx {:5.2}k rx {:5.2}k | loss {:3.0}% jit {:3.0}ms rtt {rtt}ms buf {}ms conceal {} late {} resync {} dry {} | auth-fail {} replay {} | {peer} | mic {} spk {} dBFS",
         s.elapsed.as_secs_f32(),
         s.profile,
         kbit(s.tx_bps),
@@ -240,6 +240,7 @@ fn print_stats(s: &Stats) {
         s.buffer_ms,
         s.playout.concealed_units,
         s.playout.late,
+        s.playout.resyncs,
         s.playout.underruns,
         s.auth_failures,
         s.replays,

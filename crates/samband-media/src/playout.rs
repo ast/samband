@@ -18,7 +18,10 @@ pub struct PlayoutStats {
     pub undecodable: u64,
     /// 20 ms units filled by concealment because a record was missing.
     pub concealed_units: u64,
-    /// Times playout ran dry and had to rebuffer.
+    /// Times the stream arrived later than the buffer allowed for and
+    /// playout was shifted back to follow it (the delay grew).
+    pub resyncs: u64,
+    /// Times nothing arrived for so long that playout stopped and rebuffered.
     pub underruns: u64,
 }
 
@@ -27,6 +30,10 @@ struct Stored {
     frames: Vec<u8>,
     end: bool,
 }
+
+/// Units of nothing-buffered concealment before playout gives up and waits
+/// to rebuffer (one second).
+const MAX_DRY_UNITS: u32 = 50;
 
 pub struct Playout {
     decoder: Decoder,
@@ -41,6 +48,8 @@ pub struct Playout {
     delay_units: u32,
     /// Most recent unwrapped timestamp, reference for unwrapping.
     last_ts: Option<u64>,
+    /// Consecutive units concealed with nothing at all buffered.
+    dry_units: u32,
     stats: PlayoutStats,
 }
 
@@ -56,6 +65,7 @@ impl Playout {
             start_in: None,
             delay_units: delay_ms.div_ceil(20),
             last_ts: None,
+            dry_units: 0,
             stats: PlayoutStats::default(),
         }
     }
@@ -89,10 +99,23 @@ impl Playout {
     }
 
     pub fn insert(&mut self, media: &Media) {
+        let newest_before = self.last_ts;
         let ts = self.unwrap_ts(media.timestamp);
-        if self.next.is_some_and(|next| ts < next) || self.records.contains_key(&ts) {
+        if self.records.contains_key(&ts) {
             self.stats.late += 1;
             return;
+        }
+        if self.next.is_some_and(|next| ts < next) {
+            // Past its playout time. If it is nevertheless the newest record
+            // seen, the whole stream is running late (not this one record
+            // overtaken by others): follow it rather than discard everything
+            // from now on. Decoded audio not yet played stays in front of it.
+            if newest_before.is_some_and(|newest| ts <= newest) || !self.records.is_empty() {
+                self.stats.late += 1;
+                return;
+            }
+            self.stats.resyncs += 1;
+            self.next = Some(ts);
         }
         self.stats.accepted += 1;
         self.records
@@ -133,6 +156,7 @@ impl Playout {
         if let Some(stored) = self.records.remove(&next) {
             match self.decoder.decode(stored.mode, &stored.frames) {
                 Ok(pcm) => {
+                    self.dry_units = 0;
                     self.next = Some(next + (pcm.len() / CHUNK) as u64);
                     self.ready.extend(pcm);
                     if stored.end && self.records.is_empty() {
@@ -145,12 +169,17 @@ impl Playout {
                     self.conceal(next);
                 }
             }
-        } else if self.records.is_empty() {
-            // Ran dry. Wait for the stream to come back, then rebuffer.
+        } else if self.records.is_empty() && self.dry_units >= MAX_DRY_UNITS {
+            // Nothing for a long time: stop, and rebuffer when the stream
+            // comes back.
             self.stats.underruns += 1;
+            self.dry_units = 0;
             self.next = None;
             self.ready.extend(self.decoder.conceal());
         } else {
+            if self.records.is_empty() {
+                self.dry_units += 1;
+            }
             self.conceal(next);
         }
     }
@@ -239,26 +268,54 @@ mod tests {
     }
 
     #[test]
-    fn rebuffers_after_running_dry() {
-        let profile = &PROFILES[2];
-        let mut tx = Packetizer::new(profile).unwrap();
-        let mut rx = Playout::new(60);
-        let mut feed = |rx: &mut Playout, units: usize| {
+    fn stops_after_a_long_gap_and_rebuffers() {
+        fn feed(tx: &mut Packetizer, rx: &mut Playout, units: usize) {
             for unit in 0..units {
                 if let Some(m) = tx.push(&speechlike(CHUNK, unit * CHUNK)).unwrap() {
                     rx.insert(&m);
                 }
                 rx.pull();
             }
-        };
-        feed(&mut rx, 40);
-        for _ in 0..50 {
+        }
+        let mut tx = Packetizer::new(&PROFILES[2]).unwrap();
+        let mut rx = Playout::new(60);
+        feed(&mut tx, &mut rx, 40);
+        for _ in 0..100 {
+            tx.idle();
             rx.pull();
         }
         assert_eq!(rx.stats().underruns, 1);
-        feed(&mut rx, 40);
-        assert_eq!(rx.stats().underruns, 1);
-        assert_eq!(rx.stats().late, 0);
+        assert_eq!(rx.stats().concealed_units, u64::from(MAX_DRY_UNITS));
+        feed(&mut tx, &mut rx, 40);
+        let stats = rx.stats();
+        assert_eq!((stats.underruns, stats.late, stats.resyncs), (1, 0, 0));
+    }
+
+    #[test]
+    fn follows_a_stream_that_starts_running_late() {
+        let profile = &PROFILES[2]; // 160 ms packets
+        let mut tx = Packetizer::new(profile).unwrap();
+        let mut records = Vec::new();
+        for unit in 0..80 {
+            records.extend(tx.push(&speechlike(CHUNK, unit * CHUNK)).unwrap());
+        }
+        let mut rx = Playout::new(40);
+        for (i, record) in records.iter().enumerate() {
+            // From the fourth packet on, everything arrives 100 ms later.
+            if i == 3 {
+                for _ in 0..5 {
+                    rx.pull();
+                }
+            }
+            rx.insert(record);
+            for _ in 0..8 {
+                rx.pull();
+            }
+        }
+        let stats = rx.stats();
+        assert_eq!(stats.late, 0, "no packet may be thrown away for a one-off delay increase");
+        assert_eq!(stats.resyncs, 1);
+        assert_eq!(stats.accepted, 10);
     }
 
     #[test]
